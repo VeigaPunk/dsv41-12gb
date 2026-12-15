@@ -1,0 +1,698 @@
+{
+ "ttft_s": 6.5107,
+ "total_s": 23.742,
+ "prompt_tokens": 39,
+ "completion_tokens": 170,
+ "decode_tps": 9.807782550898619,
+ "prompt_n": 39,
+ "cache_n": 0,
+ "text": "# How Ocean Tides Work\n\nTides are the rhythmic rise and fall of the sea, driven mainly by the gravitational pull of the Moon and, to a lesser extent, the Sun. The key idea is that gravity doesn't pull evenly on the whole Earth — it pulls a little harder on the side facing the Moon than on the far side, and that difference stretches the ocean into a pair of bulges.\n\n## The Moon's pull and the two bulges\n\nGravity weakens with distance. So the Moon pulls most strongly on the water on the near side of Earth, less strongly on Earth's center, and least strongly on the water on the far side. Relative to Earth's center, the near-side water is pulled toward the Moon, while the far-side water is effectively left behind — producing a bulge on both sides of the planet",
+ "events": [
+  {
+   "t": 6.5107,
+   "text": "#"
+  },
+  {
+   "t": 6.6599,
+   "text": " How"
+  },
+  {
+   "t": 6.8025,
+   "text": " Ocean"
+  },
+  {
+   "t": 6.9477,
+   "text": " T"
+  },
+  {
+   "t": 7.0832,
+   "text": "ides"
+  },
+  {
+   "t": 7.2002,
+   "text": " Work"
+  },
+  {
+   "t": 7.3133,
+   "text": "\n\n"
+  },
+  {
+   "t": 7.3972,
+   "text": "T"
+  },
+  {
+   "t": 7.475,
+   "text": "ides"
+  },
+  {
+   "t": 7.5797,
+   "text": " are"
+  },
+  {
+   "t": 7.7025,
+   "text": " the"
+  },
+  {
+   "t": 7.8235,
+   "text": " rhythmic"
+  },
+  {
+   "t": 7.9445,
+   "text": " rise"
+  },
+  {
+   "t": 8.0745,
+   "text": " and"
+  },
+  {
+   "t": 8.1951,
+   "text": " fall"
+  },
+  {
+   "t": 8.2872,
+   "text": " of"
+  },
+  {
+   "t": 8.3931,
+   "text": " the"
+  },
+  {
+   "t": 8.4758,
+   "text": " sea"
+  },
+  {
+   "t": 8.5966,
+   "text": ","
+  },
+  {
+   "t": 8.7124,
+   "text": " driven"
+  },
+  {
+   "t": 8.8482,
+   "text": " mainly"
+  },
+  {
+   "t": 8.9655,
+   "text": " by"
+  },
+  {
+   "t": 9.0501,
+   "text": " the"
+  },
+  {
+   "t": 9.1191,
+   "text": " gravitational"
+  },
+  {
+   "t": 9.2089,
+   "text": " pull"
+  },
+  {
+   "t": 9.2981,
+   "text": " of"
+  },
+  {
+   "t": 9.371,
+   "text": " the"
+  },
+  {
+   "t": 9.4633,
+   "text": " Moon"
+  },
+  {
+   "t": 9.5676,
+   "text": " and"
+  },
+  {
+   "t": 9.6771,
+   "text": ","
+  },
+  {
+   "t": 9.7852,
+   "text": " to"
+  },
+  {
+   "t": 9.9221,
+   "text": " a"
+  },
+  {
+   "t": 10.0295,
+   "text": " lesser"
+  },
+  {
+   "t": 10.1478,
+   "text": " extent"
+  },
+  {
+   "t": 10.2442,
+   "text": ","
+  },
+  {
+   "t": 10.3116,
+   "text": " the"
+  },
+  {
+   "t": 10.3933,
+   "text": " Sun"
+  },
+  {
+   "t": 10.4889,
+   "text": "."
+  },
+  {
+   "t": 10.6339,
+   "text": " The"
+  },
+  {
+   "t": 10.7328,
+   "text": " key"
+  },
+  {
+   "t": 10.8642,
+   "text": " idea"
+  },
+  {
+   "t": 11.0,
+   "text": " is"
+  },
+  {
+   "t": 11.1063,
+   "text": " that"
+  },
+  {
+   "t": 11.2039,
+   "text": " gravity"
+  },
+  {
+   "t": 11.3271,
+   "text": " doesn"
+  },
+  {
+   "t": 11.4483,
+   "text": "'t"
+  },
+  {
+   "t": 11.58,
+   "text": " pull"
+  },
+  {
+   "t": 11.7024,
+   "text": " evenly"
+  },
+  {
+   "t": 11.8166,
+   "text": " on"
+  },
+  {
+   "t": 11.9296,
+   "text": " the"
+  },
+  {
+   "t": 12.0572,
+   "text": " whole"
+  },
+  {
+   "t": 12.1577,
+   "text": " Earth"
+  },
+  {
+   "t": 12.2713,
+   "text": " —"
+  },
+  {
+   "t": 12.3821,
+   "text": " it"
+  },
+  {
+   "t": 12.4576,
+   "text": " pulls"
+  },
+  {
+   "t": 12.5228,
+   "text": " a"
+  },
+  {
+   "t": 12.6242,
+   "text": " little"
+  },
+  {
+   "t": 12.7155,
+   "text": " harder"
+  },
+  {
+   "t": 12.7895,
+   "text": " on"
+  },
+  {
+   "t": 12.8551,
+   "text": " the"
+  },
+  {
+   "t": 12.9368,
+   "text": " side"
+  },
+  {
+   "t": 13.0453,
+   "text": " facing"
+  },
+  {
+   "t": 13.1383,
+   "text": " the"
+  },
+  {
+   "t": 13.2188,
+   "text": " Moon"
+  },
+  {
+   "t": 13.3154,
+   "text": " than"
+  },
+  {
+   "t": 13.4141,
+   "text": " on"
+  },
+  {
+   "t": 13.4892,
+   "text": " the"
+  },
+  {
+   "t": 13.5502,
+   "text": " far"
+  },
+  {
+   "t": 13.6532,
+   "text": " side"
+  },
+  {
+   "t": 13.7382,
+   "text": ","
+  },
+  {
+   "t": 13.842,
+   "text": " and"
+  },
+  {
+   "t": 13.9497,
+   "text": " that"
+  },
+  {
+   "t": 14.0753,
+   "text": " difference"
+  },
+  {
+   "t": 14.186,
+   "text": " stretches"
+  },
+  {
+   "t": 14.3011,
+   "text": " the"
+  },
+  {
+   "t": 14.3813,
+   "text": " ocean"
+  },
+  {
+   "t": 14.4853,
+   "text": " into"
+  },
+  {
+   "t": 14.5914,
+   "text": " a"
+  },
+  {
+   "t": 14.7255,
+   "text": " pair"
+  },
+  {
+   "t": 14.851,
+   "text": " of"
+  },
+  {
+   "t": 14.9405,
+   "text": " bul"
+  },
+  {
+   "t": 15.0747,
+   "text": "ges"
+  },
+  {
+   "t": 15.1623,
+   "text": ".\n\n"
+  },
+  {
+   "t": 15.3361,
+   "text": "##"
+  },
+  {
+   "t": 15.4825,
+   "text": " The"
+  },
+  {
+   "t": 15.5746,
+   "text": " Moon"
+  },
+  {
+   "t": 15.6967,
+   "text": "'s"
+  },
+  {
+   "t": 15.7963,
+   "text": " pull"
+  },
+  {
+   "t": 15.9046,
+   "text": " and"
+  },
+  {
+   "t": 16.0213,
+   "text": " the"
+  },
+  {
+   "t": 16.0934,
+   "text": " two"
+  },
+  {
+   "t": 16.1941,
+   "text": " bul"
+  },
+  {
+   "t": 16.279,
+   "text": "ges"
+  },
+  {
+   "t": 16.3674,
+   "text": "\n\n"
+  },
+  {
+   "t": 16.4598,
+   "text": "G"
+  },
+  {
+   "t": 16.5712,
+   "text": "ravity"
+  },
+  {
+   "t": 16.6936,
+   "text": " weak"
+  },
+  {
+   "t": 16.7863,
+   "text": "ens"
+  },
+  {
+   "t": 16.9123,
+   "text": " with"
+  },
+  {
+   "t": 17.0367,
+   "text": " distance"
+  },
+  {
+   "t": 17.1388,
+   "text": "."
+  },
+  {
+   "t": 17.2455,
+   "text": " So"
+  },
+  {
+   "t": 17.3554,
+   "text": " the"
+  },
+  {
+   "t": 17.4552,
+   "text": " Moon"
+  },
+  {
+   "t": 17.5739,
+   "text": " pulls"
+  },
+  {
+   "t": 17.6749,
+   "text": " most"
+  },
+  {
+   "t": 17.7912,
+   "text": " strongly"
+  },
+  {
+   "t": 17.8613,
+   "text": " on"
+  },
+  {
+   "t": 17.9525,
+   "text": " the"
+  },
+  {
+   "t": 18.0694,
+   "text": " water"
+  },
+  {
+   "t": 18.1596,
+   "text": " on"
+  },
+  {
+   "t": 18.2492,
+   "text": " the"
+  },
+  {
+   "t": 18.345,
+   "text": " near"
+  },
+  {
+   "t": 18.4544,
+   "text": " side"
+  },
+  {
+   "t": 18.5462,
+   "text": " of"
+  },
+  {
+   "t": 18.6355,
+   "text": " Earth"
+  },
+  {
+   "t": 18.7144,
+   "text": ","
+  },
+  {
+   "t": 18.8178,
+   "text": " less"
+  },
+  {
+   "t": 18.9245,
+   "text": " strongly"
+  },
+  {
+   "t": 18.9932,
+   "text": " on"
+  },
+  {
+   "t": 19.0469,
+   "text": " Earth"
+  },
+  {
+   "t": 19.1352,
+   "text": "'s"
+  },
+  {
+   "t": 19.2336,
+   "text": " center"
+  },
+  {
+   "t": 19.3097,
+   "text": ","
+  },
+  {
+   "t": 19.4121,
+   "text": " and"
+  },
+  {
+   "t": 19.5202,
+   "text": " least"
+  },
+  {
+   "t": 19.6052,
+   "text": " strongly"
+  },
+  {
+   "t": 19.6739,
+   "text": " on"
+  },
+  {
+   "t": 19.738,
+   "text": " the"
+  },
+  {
+   "t": 19.867,
+   "text": " water"
+  },
+  {
+   "t": 19.9568,
+   "text": " on"
+  },
+  {
+   "t": 20.034,
+   "text": " the"
+  },
+  {
+   "t": 20.1349,
+   "text": " far"
+  },
+  {
+   "t": 20.2414,
+   "text": " side"
+  },
+  {
+   "t": 20.3365,
+   "text": "."
+  },
+  {
+   "t": 20.4579,
+   "text": " Relative"
+  },
+  {
+   "t": 20.5886,
+   "text": " to"
+  },
+  {
+   "t": 20.6795,
+   "text": " Earth"
+  },
+  {
+   "t": 20.7996,
+   "text": "'s"
+  },
+  {
+   "t": 20.906,
+   "text": " center"
+  },
+  {
+   "t": 20.9965,
+   "text": ","
+  },
+  {
+   "t": 21.0966,
+   "text": " the"
+  },
+  {
+   "t": 21.1671,
+   "text": " near"
+  },
+  {
+   "t": 21.2637,
+   "text": "-side"
+  },
+  {
+   "t": 21.3357,
+   "text": " water"
+  },
+  {
+   "t": 21.4309,
+   "text": " is"
+  },
+  {
+   "t": 21.5509,
+   "text": " pulled"
+  },
+  {
+   "t": 21.6587,
+   "text": " toward"
+  },
+  {
+   "t": 21.7634,
+   "text": " the"
+  },
+  {
+   "t": 21.8728,
+   "text": " Moon"
+  },
+  {
+   "t": 21.9709,
+   "text": ","
+  },
+  {
+   "t": 22.0598,
+   "text": " while"
+  },
+  {
+   "t": 22.1744,
+   "text": " the"
+  },
+  {
+   "t": 22.238,
+   "text": " far"
+  },
+  {
+   "t": 22.3265,
+   "text": "-side"
+  },
+  {
+   "t": 22.3874,
+   "text": " water"
+  },
+  {
+   "t": 22.445,
+   "text": " is"
+  },
+  {
+   "t": 22.5589,
+   "text": " effectively"
+  },
+  {
+   "t": 22.647,
+   "text": " left"
+  },
+  {
+   "t": 22.7181,
+   "text": " behind"
+  },
+  {
+   "t": 22.8123,
+   "text": " —"
+  },
+  {
+   "t": 22.9103,
+   "text": " producing"
+  },
+  {
+   "t": 23.0279,
+   "text": " a"
+  },
+  {
+   "t": 23.1326,
+   "text": " bulge"
+  },
+  {
+   "t": 23.2271,
+   "text": " on"
+  },
+  {
+   "t": 23.3522,
+   "text": " both"
+  },
+  {
+   "t": 23.455,
+   "text": " sides"
+  },
+  {
+   "t": 23.5403,
+   "text": " of"
+  },
+  {
+   "t": 23.6274,
+   "text": " the"
+  },
+  {
+   "t": 23.7415,
+   "text": " planet"
+  }
+ ],
+ "prompt": "Explain in plain prose how ocean tides work: the pull of the Moon and the Sun, spring and neap tides, and why most coasts see two high tides a day.",
+ "check": {
+  "pass": true,
+  "detail": "170 tokens generated"
+ },
+ "kind": "timeline"
+}

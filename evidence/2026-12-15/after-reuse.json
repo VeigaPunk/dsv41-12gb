@@ -1,0 +1,156 @@
+{
+ "ttft_s": 2.0849,
+ "total_s": 6.184,
+ "prompt_tokens": 1826,
+ "completion_tokens": 32,
+ "decode_tps": 7.562617251061816,
+ "prompt_n": 15,
+ "cache_n": 1811,
+ "text": "Skipping the 139 GB prefault at start (patch 03) cut launch-to-ready from 29 s to 2.8 s.",
+ "events": [
+  {
+   "t": 2.0849,
+   "text": "S"
+  },
+  {
+   "t": 2.2316,
+   "text": "ki"
+  },
+  {
+   "t": 2.3765,
+   "text": "pping"
+  },
+  {
+   "t": 2.5216,
+   "text": " the"
+  },
+  {
+   "t": 2.6567,
+   "text": " "
+  },
+  {
+   "t": 2.8046,
+   "text": "139"
+  },
+  {
+   "t": 2.974,
+   "text": " GB"
+  },
+  {
+   "t": 3.1215,
+   "text": " pref"
+  },
+  {
+   "t": 3.2587,
+   "text": "ault"
+  },
+  {
+   "t": 3.3944,
+   "text": " at"
+  },
+  {
+   "t": 3.5114,
+   "text": " start"
+  },
+  {
+   "t": 3.6248,
+   "text": " ("
+  },
+  {
+   "t": 3.7643,
+   "text": "patch"
+  },
+  {
+   "t": 3.9132,
+   "text": " "
+  },
+  {
+   "t": 4.0297,
+   "text": "03"
+  },
+  {
+   "t": 4.1661,
+   "text": ")"
+  },
+  {
+   "t": 4.3175,
+   "text": " cut"
+  },
+  {
+   "t": 4.4595,
+   "text": " launch"
+  },
+  {
+   "t": 4.5916,
+   "text": "-to"
+  },
+  {
+   "t": 4.7493,
+   "text": "-ready"
+  },
+  {
+   "t": 4.8619,
+   "text": " from"
+  },
+  {
+   "t": 4.9788,
+   "text": " "
+  },
+  {
+   "t": 5.0838,
+   "text": "29"
+  },
+  {
+   "t": 5.2224,
+   "text": " s"
+  },
+  {
+   "t": 5.3282,
+   "text": " to"
+  },
+  {
+   "t": 5.4359,
+   "text": " "
+  },
+  {
+   "t": 5.6062,
+   "text": "2"
+  },
+  {
+   "t": 5.711,
+   "text": "."
+  },
+  {
+   "t": 5.8326,
+   "text": "8"
+  },
+  {
+   "t": 5.9278,
+   "text": " s"
+  },
+  {
+   "t": 6.0358,
+   "text": "."
+  }
+ ],
+ "prompt": "And which change cut the time from launch to ready?",
+ "first_turn": {
+  "ttft_s": 77.9658,
+  "total_s": 86.404,
+  "prompt_tokens": 1752,
+  "completion_tokens": 60,
+  "decode_tps": 7.001743196708754,
+  "prompt_n": 1751,
+  "cache_n": 1,
+  "text": "The pinned host-RAM expert tier (patch 05, 12 GiB) gave the largest single decode speed-up: counting went from 8.0 to 12.2 tok/s (+52%) and prose from 6.5 to 8.1 tok/s (+25%).",
+  "tool_call": {
+   "name": null,
+   "arguments": ""
+  }
+ },
+ "check": {
+  "pass": true,
+  "detail": "1811 of 1826 prompt tokens reused"
+ },
+ "kind": "reuse"
+}

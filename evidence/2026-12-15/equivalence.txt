@@ -1,0 +1,4 @@
+prompt 0: identical_text=True tokens=35/35 common_prefix=35 max_logprob_diff=0.00e+00 top5_identical=True
+prompt 1: identical_text=True tokens=64/64 common_prefix=64 max_logprob_diff=0.00e+00 top5_identical=True
+prompt 2: identical_text=True tokens=21/21 common_prefix=21 max_logprob_diff=0.00e+00 top5_identical=True
+eq-unpatched vs eq-patched-off: BIT_IDENTICAL=True

@@ -1,0 +1,522 @@
+{
+ "ttft_s": 10.7919,
+ "total_s": 25.387,
+ "prompt_tokens": 73,
+ "completion_tokens": 127,
+ "decode_tps": 8.632542864172212,
+ "prompt_n": 73,
+ "cache_n": 0,
+ "text": "```python\ndef top_vram(csv_text, n=3):\n    rows = []\n    for line in csv_text.strip().splitlines():\n        if not line.strip():\n            continue\n        parts = [p.strip() for p in line.split(\",\")]\n        pid, name, mem = parts[0], parts[1], parts[2]\n        mib = int(mem.replace(\"MiB\", \"\").replace(\"Mi\", \"\").strip())\n        rows.append((pid, name, mib))\n    rows.sort(key=lambda r: r[2], reverse=True)\n    return rows[:n]\n```",
+ "events": [
+  {
+   "t": 10.7919,
+   "text": "```"
+  },
+  {
+   "t": 10.9542,
+   "text": "python"
+  },
+  {
+   "t": 11.0968,
+   "text": "\n"
+  },
+  {
+   "t": 11.1911,
+   "text": "def"
+  },
+  {
+   "t": 11.3654,
+   "text": " top"
+  },
+  {
+   "t": 11.5895,
+   "text": "_v"
+  },
+  {
+   "t": 11.7402,
+   "text": "ram"
+  },
+  {
+   "t": 11.9355,
+   "text": "(c"
+  },
+  {
+   "t": 12.0855,
+   "text": "sv"
+  },
+  {
+   "t": 12.2241,
+   "text": "_text"
+  },
+  {
+   "t": 12.3421,
+   "text": ","
+  },
+  {
+   "t": 12.472,
+   "text": " n"
+  },
+  {
+   "t": 12.6093,
+   "text": "="
+  },
+  {
+   "t": 12.7426,
+   "text": "3"
+  },
+  {
+   "t": 12.8699,
+   "text": "):\n"
+  },
+  {
+   "t": 13.0195,
+   "text": "   "
+  },
+  {
+   "t": 13.1269,
+   "text": " rows"
+  },
+  {
+   "t": 13.256,
+   "text": " ="
+  },
+  {
+   "t": 13.3696,
+   "text": " []\n"
+  },
+  {
+   "t": 13.4814,
+   "text": "   "
+  },
+  {
+   "t": 13.5782,
+   "text": " for"
+  },
+  {
+   "t": 13.6947,
+   "text": " line"
+  },
+  {
+   "t": 13.7993,
+   "text": " in"
+  },
+  {
+   "t": 13.9065,
+   "text": " csv"
+  },
+  {
+   "t": 14.0343,
+   "text": "_text"
+  },
+  {
+   "t": 14.1655,
+   "text": ".strip"
+  },
+  {
+   "t": 14.2883,
+   "text": "()."
+  },
+  {
+   "t": 14.4267,
+   "text": "split"
+  },
+  {
+   "t": 14.531,
+   "text": "lines"
+  },
+  {
+   "t": 14.6297,
+   "text": "():\n"
+  },
+  {
+   "t": 14.7206,
+   "text": "       "
+  },
+  {
+   "t": 14.795,
+   "text": " if"
+  },
+  {
+   "t": 14.8973,
+   "text": " not"
+  },
+  {
+   "t": 15.0043,
+   "text": " line"
+  },
+  {
+   "t": 15.0991,
+   "text": ".strip"
+  },
+  {
+   "t": 15.1849,
+   "text": "():\n"
+  },
+  {
+   "t": 15.2989,
+   "text": "           "
+  },
+  {
+   "t": 15.396,
+   "text": " continue"
+  },
+  {
+   "t": 15.5009,
+   "text": "\n"
+  },
+  {
+   "t": 15.6153,
+   "text": "       "
+  },
+  {
+   "t": 15.6962,
+   "text": " parts"
+  },
+  {
+   "t": 15.8401,
+   "text": " ="
+  },
+  {
+   "t": 15.9361,
+   "text": " ["
+  },
+  {
+   "t": 16.0408,
+   "text": "p"
+  },
+  {
+   "t": 16.1499,
+   "text": ".strip"
+  },
+  {
+   "t": 16.2424,
+   "text": "()"
+  },
+  {
+   "t": 16.3675,
+   "text": " for"
+  },
+  {
+   "t": 16.4806,
+   "text": " p"
+  },
+  {
+   "t": 16.5967,
+   "text": " in"
+  },
+  {
+   "t": 16.7079,
+   "text": " line"
+  },
+  {
+   "t": 16.8209,
+   "text": ".split"
+  },
+  {
+   "t": 16.9252,
+   "text": "(\",\""
+  },
+  {
+   "t": 17.0486,
+   "text": ")]\n"
+  },
+  {
+   "t": 17.1819,
+   "text": "       "
+  },
+  {
+   "t": 17.2802,
+   "text": " pid"
+  },
+  {
+   "t": 17.4231,
+   "text": ","
+  },
+  {
+   "t": 17.5302,
+   "text": " name"
+  },
+  {
+   "t": 17.6334,
+   "text": ","
+  },
+  {
+   "t": 17.7256,
+   "text": " mem"
+  },
+  {
+   "t": 17.8436,
+   "text": " ="
+  },
+  {
+   "t": 17.9615,
+   "text": " parts"
+  },
+  {
+   "t": 18.0725,
+   "text": "["
+  },
+  {
+   "t": 18.2343,
+   "text": "0"
+  },
+  {
+   "t": 18.3393,
+   "text": "],"
+  },
+  {
+   "t": 18.4152,
+   "text": " parts"
+  },
+  {
+   "t": 18.5453,
+   "text": "["
+  },
+  {
+   "t": 18.6422,
+   "text": "1"
+  },
+  {
+   "t": 18.7246,
+   "text": "],"
+  },
+  {
+   "t": 18.795,
+   "text": " parts"
+  },
+  {
+   "t": 18.9324,
+   "text": "["
+  },
+  {
+   "t": 19.0145,
+   "text": "2"
+  },
+  {
+   "t": 19.0907,
+   "text": "]\n"
+  },
+  {
+   "t": 19.2132,
+   "text": "       "
+  },
+  {
+   "t": 19.3263,
+   "text": " m"
+  },
+  {
+   "t": 19.4673,
+   "text": "ib"
+  },
+  {
+   "t": 19.5862,
+   "text": " ="
+  },
+  {
+   "t": 19.6764,
+   "text": " int"
+  },
+  {
+   "t": 19.7687,
+   "text": "(m"
+  },
+  {
+   "t": 19.8543,
+   "text": "em"
+  },
+  {
+   "t": 19.9485,
+   "text": ".replace"
+  },
+  {
+   "t": 20.0572,
+   "text": "(\""
+  },
+  {
+   "t": 20.1701,
+   "text": "Mi"
+  },
+  {
+   "t": 20.2938,
+   "text": "B"
+  },
+  {
+   "t": 20.3903,
+   "text": "\","
+  },
+  {
+   "t": 20.4977,
+   "text": " \"\""
+  },
+  {
+   "t": 20.5998,
+   "text": ")."
+  },
+  {
+   "t": 20.7096,
+   "text": "replace"
+  },
+  {
+   "t": 20.8051,
+   "text": "(\""
+  },
+  {
+   "t": 20.8858,
+   "text": "Mi"
+  },
+  {
+   "t": 21.0119,
+   "text": "\","
+  },
+  {
+   "t": 21.0958,
+   "text": " \"\""
+  },
+  {
+   "t": 21.1669,
+   "text": ")."
+  },
+  {
+   "t": 21.2459,
+   "text": "strip"
+  },
+  {
+   "t": 21.34,
+   "text": "())\n"
+  },
+  {
+   "t": 21.5033,
+   "text": "       "
+  },
+  {
+   "t": 21.6599,
+   "text": " rows"
+  },
+  {
+   "t": 21.8235,
+   "text": ".append"
+  },
+  {
+   "t": 21.9603,
+   "text": "(("
+  },
+  {
+   "t": 22.088,
+   "text": "pid"
+  },
+  {
+   "t": 22.2061,
+   "text": ","
+  },
+  {
+   "t": 22.316,
+   "text": " name"
+  },
+  {
+   "t": 22.4088,
+   "text": ","
+  },
+  {
+   "t": 22.4956,
+   "text": " m"
+  },
+  {
+   "t": 22.6498,
+   "text": "ib"
+  },
+  {
+   "t": 22.7448,
+   "text": "))\n"
+  },
+  {
+   "t": 22.8411,
+   "text": "   "
+  },
+  {
+   "t": 22.9465,
+   "text": " rows"
+  },
+  {
+   "t": 23.0597,
+   "text": ".sort"
+  },
+  {
+   "t": 23.1808,
+   "text": "(key"
+  },
+  {
+   "t": 23.311,
+   "text": "=lambda"
+  },
+  {
+   "t": 23.451,
+   "text": " r"
+  },
+  {
+   "t": 23.5699,
+   "text": ":"
+  },
+  {
+   "t": 23.688,
+   "text": " r"
+  },
+  {
+   "t": 23.8102,
+   "text": "["
+  },
+  {
+   "t": 23.9962,
+   "text": "2"
+  },
+  {
+   "t": 24.1206,
+   "text": "],"
+  },
+  {
+   "t": 24.2558,
+   "text": " reverse"
+  },
+  {
+   "t": 24.3708,
+   "text": "=True"
+  },
+  {
+   "t": 24.5009,
+   "text": ")\n"
+  },
+  {
+   "t": 24.6333,
+   "text": "   "
+  },
+  {
+   "t": 24.7474,
+   "text": " return"
+  },
+  {
+   "t": 24.8586,
+   "text": " rows"
+  },
+  {
+   "t": 24.9541,
+   "text": "[:"
+  },
+  {
+   "t": 25.0583,
+   "text": "n"
+  },
+  {
+   "t": 25.1585,
+   "text": "]\n"
+  },
+  {
+   "t": 25.2589,
+   "text": "```"
+  }
+ ],
+ "prompt": "Write a Python function top_vram(csv_text, n=3) that takes the output of `nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv,noheader` and returns the n processes using the most memory as (pid, name, mib) tuples. Code only.",
+ "check": {
+  "pass": true,
+  "detail": "ran on sample input, returned [[3310, 'llama-server', 11237], [4521, 'blender', 2048], [1201, '/usr/bin/python3', 812]]"
+ },
+ "kind": "code"
+}

@@ -1,0 +1,252 @@
+diff --git i/src/llama-adapter.cpp w/src/llama-adapter.cpp
+index 824601e..a5e03ae 100644
+--- i/src/llama-adapter.cpp
++++ w/src/llama-adapter.cpp
+@@ -7,6 +7,7 @@
+ #include <map>
+ #include <cassert>
+ #include <cerrno>
++#include <cstdlib>
+ #include <cstring>
+ #include <sstream>
+ #include <stdexcept>
+@@ -148,7 +149,44 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
+     return nullptr;
+ }
+ 
++// LLAMA_LORA_EXPERTS_DEVICE: the LoRA tensors of the routed experts follow their model tensors (cpu, the
++// default), or get a copy on the device that computes the layer (gpu), so that their delta is computed where
++// the MoE cache computes the experts, without a round trip over the host
++static bool llama_adapter_lora_experts_device_gpu() {
++    static const bool enabled = []() -> bool {
++        const char * env = getenv("LLAMA_LORA_EXPERTS_DEVICE");
++        if (env == nullptr || env[0] == '\0') {
++            return false;
++        }
++        const std::string val(env);
++        if (val == "gpu") {
++            LLAMA_LOG_INFO("%s: LLAMA_LORA_EXPERTS_DEVICE=gpu: the LoRA tensors of the routed experts get a copy on the device\n", __func__);
++            return true;
++        }
++        if (val == "cpu") {
++            LLAMA_LOG_INFO("%s: LLAMA_LORA_EXPERTS_DEVICE=cpu: the LoRA tensors of the routed experts follow their model tensors\n", __func__);
++            return false;
++        }
++        throw std::runtime_error(format("%s: invalid LLAMA_LORA_EXPERTS_DEVICE '%s', expected 'cpu' or 'gpu'", __func__, val.c_str()));
++    }();
++    return enabled;
++}
++
++// the layer whose routed experts include t, -1 if t is not one of them
++static int llama_adapter_lora_expert_layer(const llama_model & model, const ggml_tensor * t) {
++    for (size_t il = 0; il < model.layers.size(); ++il) {
++        const llama_layer & layer = model.layers[il];
++        if (t == layer.ffn_gate_up_exps || t == layer.ffn_gate_exps || t == layer.ffn_up_exps || t == layer.ffn_down_exps ||
++            t == layer.ffn_gate_chexps || t == layer.ffn_up_chexps   || t == layer.ffn_down_chexps) {
++            return (int) il;
++        }
++    }
++    return -1;
++}
++
+ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
++    const bool experts_device = llama_adapter_lora_experts_device_gpu();
++
+     ggml_context * ctx_init;
+     gguf_init_params meta_gguf_params = {
+         /* .no_alloc = */ true,
+@@ -248,9 +286,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+         auto it = ctx_map.find(buft);
+         if (it == ctx_map.end()) {
+-            // add a new context
++            // add a new context, the device copies of the routed experts can double the tensors of a context
+             ggml_init_params params = {
+-                /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
++                /*.mem_size   =*/ (experts_device ? 2 : 1)*n_tensors*ggml_tensor_overhead(),
+                 /*.mem_buffer =*/ NULL,
+                 /*.no_alloc   =*/ true,
+             };
+@@ -320,6 +358,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+     }
+ 
+     // add tensors
++    size_t n_dev_bytes = 0;
+     for (auto & it : ab_map) {
+         const std::string & name = it.first;
+         llama_adapter_lora_weight & w = it.second;
+@@ -343,8 +382,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
+ 
+         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
++        bool cpu_extra = false;
+         for (auto & ex : buft_extra) {
+             if (ex == buft) {
++                cpu_extra = true;
+                 LLAMA_LOG_WARN("%s: lora for '%s' cannot use buft '%s', fallback to CPU\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
+ 
+                 auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+@@ -357,6 +398,20 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+             }
+         }
+ 
++        // a second copy of the LoRA tensors of the routed experts on the device of the layer: the MoE cache
++        // computes those experts there, so the delta is added where the input of the delta is
++        ggml_backend_buffer_type_t buft_dev = nullptr;
++        if (experts_device && !cpu_extra && ggml_backend_buffer_is_host(model_tensor->buffer)) {
++            const int il = llama_adapter_lora_expert_layer(model, model_tensor);
++            ggml_backend_dev_t dev = il < 0 ? nullptr : model.dev_layer(il);
++            if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                buft_dev = ggml_backend_dev_buffer_type(dev);
++                if (buft_dev == buft) {
++                    buft_dev = nullptr;
++                }
++            }
++        }
++
+         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
+ 
+         ggml_context * dev_ctx = ctx_for_buft(buft);
+@@ -381,6 +436,18 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+         ggml_set_name(tensor_a, w.a->name);
+         ggml_set_name(tensor_b, w.b->name);
+         adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
++
++        if (buft_dev != nullptr) {
++            ggml_context * dev_ctx_dev = ctx_for_buft(buft_dev);
++            ggml_tensor * tensor_a_dev = ggml_dup_tensor(dev_ctx_dev, w.a);
++            ggml_tensor * tensor_b_dev = ggml_dup_tensor(dev_ctx_dev, w.b);
++            ggml_set_name(tensor_a_dev, w.a->name);
++            ggml_set_name(tensor_b_dev, w.b->name);
++            adapter.ab_map[name].a_dev = tensor_a_dev;
++            adapter.ab_map[name].b_dev = tensor_b_dev;
++            adapter.n_dev_sites++;
++            n_dev_bytes += ggml_nbytes(tensor_a_dev) + ggml_nbytes(tensor_b_dev);
++        }
+     }
+ 
+     // allocate tensors / buffers and zero
+@@ -399,10 +466,15 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+         }
+     }
+ 
++    if (adapter.n_dev_sites > 0) {
++        LLAMA_LOG_INFO("%s: %u of %zu LoRA targets of the routed experts on the device, %.2f MiB\n",
++                __func__, adapter.n_dev_sites, adapter.ab_map.size(), n_dev_bytes/1024.0/1024.0);
++    }
++
+     // set tensor data
+     {
+         std::vector<uint8_t> read_buf;
+-        auto set_tensor = [&](ggml_tensor * orig, ggml_tensor * dev) {
++        auto set_tensor = [&](ggml_tensor * orig, ggml_tensor * dev, ggml_tensor * dev_dev) {
+             const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), gguf_find_tensor(ctx_gguf.get(), orig->name));
+             const size_t size = ggml_nbytes(orig);
+             if (offs + size < offs || offs + size > gguf_file.size()) {
+@@ -412,12 +484,15 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+             gguf_file.seek(offs, SEEK_SET);
+             gguf_file.read_raw(read_buf.data(), size);
+             ggml_backend_tensor_set(dev, read_buf.data(), 0, size);
++            if (dev_dev != nullptr) {
++                ggml_backend_tensor_set(dev_dev, read_buf.data(), 0, size);
++            }
+         };
+         for (auto & it : adapter.ab_map) {
+             auto orig = ab_map[it.first];
+             auto dev  = it.second;
+-            set_tensor(orig.a, dev.a);
+-            set_tensor(orig.b, dev.b);
++            set_tensor(orig.a, dev.a, dev.a_dev);
++            set_tensor(orig.b, dev.b, dev.b_dev);
+         }
+     }
+ 
+diff --git i/src/llama-adapter.h w/src/llama-adapter.h
+index f0b1e50..a4e1c3f 100644
+--- i/src/llama-adapter.h
++++ w/src/llama-adapter.h
+@@ -49,6 +49,11 @@ struct llama_adapter_lora_weight {
+     ggml_tensor * a = nullptr;
+     ggml_tensor * b = nullptr;
+ 
++    // the same tensors on the device that computes the experts of the layer, when the LoRA targets routed
++    // experts and LLAMA_LORA_EXPERTS_DEVICE=gpu (see llama-adapter.cpp); nullptr otherwise
++    ggml_tensor * a_dev = nullptr;
++    ggml_tensor * b_dev = nullptr;
++
+     // get actual scale based on rank and alpha
+     float get_scale(float alpha, float adapter_scale) const {
+         const float rank  = (float) b->ne[0];
+@@ -77,13 +82,18 @@ struct llama_adapter_lora {
+     // activated lora (aLoRA)
+     std::vector<llama_token> alora_invocation_tokens;
+ 
++    // LoRA targets of routed experts with a device copy (see LLAMA_LORA_EXPERTS_DEVICE)
++    uint32_t n_dev_sites = 0;
++
+     explicit llama_adapter_lora(llama_model * model) : model(model) {}
+     ~llama_adapter_lora() = default;
+ 
+     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
+ 
+     uint32_t get_n_nodes() const {
+-        return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat
++        // a, b, scale, add, 2 x mul_mat; a rank-1 delta computed on the device adds 2 x get_rows, 2 x mul,
++        // 1 x sum_rows, up to 3 reshapes and 1 cont (see build_lora_mm_id)
++        return ab_map.size() * (n_dev_sites > 0 ? 14u : 6u);
+     }
+ };
+ 
+diff --git i/src/llama-graph.cpp w/src/llama-graph.cpp
+index 1db3be8..f1db5e6 100644
+--- i/src/llama-graph.cpp
++++ w/src/llama-graph.cpp
+@@ -2015,15 +2015,42 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+             continue;
+         }
+ 
++        // the experts served from the MoE cache are computed on the device, so their delta is computed there too
++        const bool lw_dev = slots != nullptr && cached && lw->a_dev != nullptr;
++
++        ggml_tensor * lw_a = lw_dev ? lw->a_dev : lw->a;
++        ggml_tensor * lw_b = lw_dev ? lw->b_dev : lw->b;
++
+         const float alpha = lora.first->alpha;
+-        const float rank  = (float) lw->b->ne[0];
++        const float rank  = (float) lw_b->ne[0];
+         const float scale = alpha ? lora.second * alpha / rank : lora.second;
+ 
+-        ggml_tensor * ab_cur = ggml_mul_mat_id(
+-                ctx0, lw->b,
+-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
+-                ids
+-                );
++        ggml_tensor * ab_cur;
++        if (lw_dev && rank == 1.0f && lw_a->ne[2] == lw_b->ne[2]) {
++            // a rank-1 delta is a dot product and a scaled row per selected expert: no mul_mat_id, which has no
++            // fast path for K = 1 or a single row on the devices and falls back to one with a stream sync
++            // a is [n_ff, 1, n_expert], b is [1, n_embd, n_expert], cur is [n_ff, n_expert_used, n_tokens]
++            const int64_t n_ff     = lw_a->ne[0];
++            const int64_t n_expert = lw_a->ne[2];
++            const int64_t n_embd   = lw_b->ne[1];
++            const int64_t n_used   = ids->ne[0];
++            const int64_t n_tokens = ids->ne[1];
++
++            ggml_tensor * ids_flat = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
++            ids_flat = ggml_reshape_1d(ctx0, ids_flat, n_used*n_tokens);
++
++            ggml_tensor * a_sel = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, lw_a, n_ff, n_expert), ids_flat);
++            ggml_tensor * w_sel = ggml_sum_rows(ctx0, ggml_mul(ctx0, cur, ggml_reshape_3d(ctx0, a_sel, n_ff, n_used, n_tokens)));
++
++            ggml_tensor * b_sel = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, lw_b, n_embd, n_expert), ids_flat);
++            ab_cur = ggml_mul(ctx0, ggml_reshape_3d(ctx0, b_sel, n_embd, n_used, n_tokens), w_sel);
++        } else {
++            ab_cur = ggml_mul_mat_id(
++                    ctx0, lw_b,
++                    ggml_mul_mat_id(ctx0, lw_a, cur, ids),
++                    ids
++                    );
++        }
+ 
+         ab_cur = ggml_scale(ctx0, ab_cur, scale);
+         res = ggml_add(ctx0, res, ab_cur);

@@ -1,0 +1,34 @@
+{
+ "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+ "ram_kib": 31721804,
+ "gpu": "NVIDIA GeForce RTX 5070, 12227 MiB, 615.78.08",
+ "kernel": "7.2.11-arch1-1",
+ "llama_cpp": {
+  "tag": "b13299",
+  "commit": "db5c8a04f6c143eab10a606a52c8ed47a45b74de"
+ },
+ "patches": {
+  "01-reader-env.patch": "80c7f8cdce3c4735b324e2d1406dc2778ddd8ad2d51dac922d89621cbeb3cf65",
+  "02-prefill-populate.patch": "7621a4e860833bc58b47c90c48763db5bcb5c2e3a4749fe824c966320a584829",
+  "03-cache-batch-ceiling.patch": "17100792201d62ea7943abd66036a42c46a409ac043c23945a73799fe363c37b",
+  "04-mmap-no-populate.patch": "296c0f8ca42d1f6408cf648eae920f1b4feb871e68b6b2e50789a6de48f0d01c",
+  "05-cache-policy-env.patch": "8057f74778f4f95db7fccf3088bbe7be2040693143b802f792775e3a7fc45cf3",
+  "06-ram-tier.patch": "b82bb4112631aa3f276954aaeec4fcda10b2ede8e93fb5a2f73511dec1c457cd",
+  "07-adaptive-ubatch.patch": "ac8c745bd7bb48b5faf417b620be021003bbb8a2c4397c1a3587090f43d897b4",
+  "08-lora-expert-device.patch": "8a05dbf770c8d45ab57e38df6726246fcddde443e208558eb7a676f9bc46d5ad"
+ },
+ "library_sha256": {
+  "unpatched": {
+   "libllama.so": "6c21b9729f027e33be4044b06ae1f875cad75efc0b5e77812d9407bd4910037e",
+   "libggml-base.so": "ecc611f0e5dc02324599cf83dcacccd707ae2f7a7a07c073dc1fe15b27fc7481",
+   "libggml-cuda.so": "a1e28dcf0036d738d1bad68eb4433843c5d45d13dc72df9a0777e40596733df5",
+   "libllama-server-impl.so": "2cd74139ed595ce2bf9214bf16843b0bf41b6a35c4d67fb9fdd62e96cfad1a4b"
+  },
+  "patched": {
+   "libllama.so": "c47e479593d2641a96f37efc96c5cd7ebf06adfc73b946a8725c2307197f125c",
+   "libggml-base.so": "3aa3c9b79ec8a037c1ad3a0e3cad5269d337d4c3b5fcb251fac56e547ebf2766",
+   "libggml-cuda.so": "0fe8dca3e861c09f31c0403a0cfc507f9ea1cdb5421242ac806970dd019ed450",
+   "libllama-server-impl.so": "be5b5403eee73e9f2a9ac3da5b9d8951f2b6638c3a862639b26fd425d5ac890e"
+  }
+ }
+}

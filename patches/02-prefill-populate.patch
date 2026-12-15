@@ -1,0 +1,555 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 172789b..fb6086f 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -31,6 +31,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/ggml-cpu.cpp
+         ggml-cpu/repack.cpp
+         ggml-cpu/repack.h
++        ggml-cpu/moe-prefill.cpp
++        ggml-cpu/moe-prefill.h
+         ggml-cpu/hbm.cpp
+         ggml-cpu/hbm.h
+         ggml-cpu/quants.c
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 60e8617..430f54d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -15,6 +15,7 @@
+ #include "ggml.h"
+ #include "common.h"
+ #include "tiled/tiled.h"
++#include "moe-prefill.h"
+ 
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+ #include <malloc.h> // using malloc.h with MSC/MINGW
+@@ -1764,6 +1765,15 @@ static void ggml_compute_forward_mul_mat_id(
+     const int n_ids = ids->ne[0]; // n_expert_used
+     const int n_as  = ne02;       // n_expert
+ 
++    // large ubatches read the selected host experts from the model mapping on the threads below
++    // and take a major fault per page: populate those ranges before they are read (see moe-prefill.h)
++    // the threadpool identifies the graph, a concurrent graph must not end the job of this one
++    const void * moe_prefill_owner = params->threadpool;
++    const bool moe_prefill = moe_prefill_owner != NULL && ggml_cpu_moe_prefill_wanted(src0, ids) != 0;
++    if (moe_prefill && ith == 0) {
++        ggml_cpu_moe_prefill_begin(src0, ids, moe_prefill_owner);
++    }
++
+     void * wdata_cur = params->wdata;
+ 
+     if (src1->type != vec_dot_type) {
+@@ -1863,6 +1873,11 @@ static void ggml_compute_forward_mul_mat_id(
+             continue;
+         }
+ 
++        // the weight rows of this expert are read below: wait for them to be resident
++        if (moe_prefill) {
++            ggml_cpu_moe_prefill_wait(cur_a, moe_prefill_owner);
++        }
++
+         // tiled takes over if profitable for this expert (see tiled.h)
+         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+             continue;
+@@ -1922,6 +1937,14 @@ static void ggml_compute_forward_mul_mat_id(
+         }
+     }
+ 
++    if (moe_prefill) {
++        // no thread reads the ranges anymore, the job of this op can be released
++        ggml_barrier(params->threadpool);
++        if (ith == 0) {
++            ggml_cpu_moe_prefill_end(moe_prefill_owner);
++        }
++    }
++
+     ggml_compute_forward_mul_mat_id_scale(params, dst);
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/moe-prefill.cpp b/ggml/src/ggml-cpu/moe-prefill.cpp
+new file mode 100644
+index 0000000..503072b
+--- /dev/null
++++ b/ggml/src/ggml-cpu/moe-prefill.cpp
+@@ -0,0 +1,438 @@
++#include "moe-prefill.h"
++
++#include "ggml-impl.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#if defined(__linux__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++// MADV_POPULATE_READ was added in Linux 5.14; the value is the same on all architectures
++#ifndef MADV_POPULATE_READ
++#define MADV_POPULATE_READ 22
++#endif
++
++namespace {
++
++constexpr int64_t max_experts = 8192;
++constexpr int64_t min_tokens  = 33;   // ubatches above the MoE cache batch ceiling (llama-moe-cache.cpp: max_batch)
++constexpr int     max_threads = 32;
++constexpr size_t  chunk_size  = 2ull*1024*1024; // one readahead window, the drives here have read_ahead_kb = 2048
++
++int read_env_threads() {
++    const char * env = getenv("LLAMA_MOE_PREFILL_IO_THREADS");
++    if (env == nullptr || *env == '\0') {
++        return 0;
++    }
++    const long v = strtol(env, nullptr, 10);
++    if (v <= 0) {
++        return 0;
++    }
++    return (int) std::min<long>(v, max_threads);
++}
++
++// read once, so the disabled path is one load and no guarded local initialization per op or thread
++const int    g_env_threads = read_env_threads();
++#if defined(__linux__)
++const size_t g_page        = (size_t) sysconf(_SC_PAGESIZE);
++#else
++const size_t g_page        = 0;
++#endif
++
++// the graph of the job in use, claimed by begin and released by end after the queue drained.
++// a second graph cannot end the job of the first one: its wait/end calls do not match the owner
++std::atomic<const void *> g_owner{nullptr};
++
++// created on the first begin with a positive configuration, never freed: no global object with a
++// mutex taking destructor exists on the disabled path and at process exit
++struct state;
++
++std::atomic<state *> g_state{nullptr};
++
++uint64_t now_ns() {
++    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++struct job {
++    const uint8_t *   base     = nullptr;
++    size_t            stride   = 0; // bytes of one expert
++    int64_t           n_expert = 0;
++    std::atomic<bool> active{false};
++    std::vector<uint8_t> used; // [n_expert], published before the barrier of the op
++    std::vector<uint8_t> done; // [n_expert], under mutex
++    std::mutex              mutex;
++    std::condition_variable cv;
++};
++
++struct piece {
++    job *   j      = nullptr;
++    int64_t expert = 0;
++};
++
++struct state {
++    std::mutex              m;
++    std::condition_variable cv_work;
++    std::condition_variable cv_idle;
++    std::vector<piece>      queue;
++    size_t                  head = 0; // pieces before head are taken
++    size_t                  busy = 0; // pieces being populated
++    bool                    stop = false;
++    std::vector<std::thread> threads;
++
++    job j;
++
++    std::atomic<bool> populate_ok{true};
++
++    std::atomic<uint64_t> n_ops{0};       // hooked ops that started a job
++    std::atomic<uint64_t> n_experts{0};   // expert ranges populated
++    std::atomic<uint64_t> n_bytes{0};     // bytes of those ranges
++    std::atomic<uint64_t> populate_ns{0}; // worker time of the ranges
++    std::atomic<uint64_t> op_ns{0};       // wall time of begin to end
++    std::atomic<uint64_t> op_start_ns{0};
++    std::atomic<uint64_t> wait_ns{0};     // time the compute threads spent on the per-expert gate
++    std::atomic<uint64_t> n_waits{0};
++
++    std::mutex             stats_mutex;
++    std::map<int, uint64_t> errno_count;
++
++    explicit state(int n) {
++        try {
++            for (int i = 0; i < n; ++i) {
++                threads.emplace_back(worker, this);
++            }
++        } catch (...) {
++            // the threads before the failure are joined before the members are destroyed
++            {
++                std::lock_guard<std::mutex> lock(m);
++                stop = true;
++            }
++            cv_work.notify_all();
++            for (std::thread & t : threads) {
++                if (t.joinable()) {
++                    t.join();
++                }
++            }
++            throw;
++        }
++        GGML_LOG_INFO("%s: MoE prefill populate with %d I/O threads\n", __func__, n);
++    }
++
++    ~state() {
++        {
++            std::lock_guard<std::mutex> lock(m);
++            stop = true;
++        }
++        cv_work.notify_all();
++        for (std::thread & t : threads) {
++            if (t.joinable()) {
++                t.join();
++            }
++        }
++    }
++
++    static void worker(state * s);
++};
++
++void record_errno(state * s, int err, const char * advice) {
++    std::lock_guard<std::mutex> lock(s->stats_mutex);
++    uint64_t & count = s->errno_count[err];
++    count++;
++    if (count == 1) {
++        GGML_LOG_WARN("%s: madvise(%s) failed: %s\n", __func__, advice, strerror(err));
++    }
++}
++
++// populate [addr, addr + size): the start is page aligned, the length is passed unrounded and the
++// kernel rounds it up. the reads of the whole range are queued before the pages are waited for
++void populate_range(state * s, const uint8_t * addr, size_t size) {
++#if defined(__linux__)
++    if (g_page == 0 || (g_page & (g_page - 1)) != 0) {
++        return;
++    }
++    const uintptr_t beg = (uintptr_t) addr & ~(uintptr_t) (g_page - 1);
++    const uintptr_t end = (uintptr_t) addr + size;
++    if (end <= beg) {
++        return;
++    }
++
++    for (uintptr_t p = beg; p < end; ) {
++        const size_t n = (size_t) std::min<uintptr_t>(chunk_size, end - p);
++        if (madvise((void *) p, n, MADV_WILLNEED) != 0) {
++            record_errno(s, errno, "MADV_WILLNEED");
++        }
++        p += n;
++    }
++    if (!s->populate_ok.load(std::memory_order_relaxed)) {
++        return;
++    }
++    for (uintptr_t p = beg; p < end; ) {
++        const size_t n = (size_t) std::min<uintptr_t>(chunk_size, end - p);
++        if (madvise((void *) p, n, MADV_POPULATE_READ) != 0) {
++            const int err = errno;
++            if (err == EINVAL && s->populate_ok.exchange(false)) {
++                GGML_LOG_WARN("%s: MADV_POPULATE_READ is not supported, using MADV_WILLNEED only\n", __func__);
++            }
++            record_errno(s, err, "MADV_POPULATE_READ");
++        }
++        p += n;
++    }
++#else
++    GGML_UNUSED(s);
++    GGML_UNUSED(addr);
++    GGML_UNUSED(size);
++#endif
++}
++
++void state_worker(state * s) {
++    for (;;) {
++        piece item;
++        {
++            std::unique_lock<std::mutex> lock(s->m);
++            s->cv_work.wait(lock, [s] { return s->stop || s->head < s->queue.size(); });
++            if (s->head == s->queue.size()) {
++                if (s->stop) {
++                    return;
++                }
++                continue;
++            }
++            item = s->queue[s->head++];
++            if (s->head == s->queue.size()) {
++                s->queue.clear();
++                s->head = 0;
++            }
++            s->busy++;
++        }
++
++        const uint64_t t0 = now_ns();
++        populate_range(s, item.j->base + item.expert*item.j->stride, item.j->stride);
++        s->populate_ns.fetch_add(now_ns() - t0);
++
++        {
++            std::lock_guard<std::mutex> lock(item.j->mutex);
++            item.j->done[item.expert] = 1;
++        }
++        item.j->cv.notify_all();
++
++        {
++            std::lock_guard<std::mutex> lock(s->m);
++            s->busy--;
++            if (s->busy == 0 && s->head == s->queue.size()) {
++                s->cv_idle.notify_all();
++            }
++        }
++    }
++}
++
++void state::worker(state * s) {
++    state_worker(s);
++}
++
++void print_stats() {
++    state * s = g_state.load(std::memory_order_acquire);
++    if (s == nullptr) {
++        return;
++    }
++    const double  ns  = 1e-9;
++    const uint64_t ops = s->n_ops.load();
++    const double  div = ops > 0 ? (double) ops : 1.0;
++    GGML_LOG_INFO("%s: ops = %llu, experts = %llu, %.2f MiB populated, populate %.3f s total (%.3f s/op), "
++                  "op wall %.3f s total (%.3f s/op), gate wait %.3f s total (%.3f s/op, %llu waits)\n",
++        __func__,
++        (unsigned long long) ops,
++        (unsigned long long) s->n_experts.load(),
++        s->n_bytes.load()/1024.0/1024.0,
++        s->populate_ns.load()*ns,
++        s->populate_ns.load()*ns/div,
++        s->op_ns.load()*ns,
++        s->op_ns.load()*ns/div,
++        s->wait_ns.load()*ns,
++        s->wait_ns.load()*ns/div,
++        (unsigned long long) s->n_waits.load());
++
++    std::lock_guard<std::mutex> lock(s->stats_mutex);
++    for (const auto & [err, count] : s->errno_count) {
++        GGML_LOG_INFO("%s: madvise failures, errno %d (%s): %llu\n",
++            __func__, err, strerror(err), (unsigned long long) count);
++    }
++}
++
++// the owner of the job in use calls this once: create the pool and register the shutdown statistics
++state * state_get() {
++    state * s = g_state.load(std::memory_order_acquire);
++    if (s != nullptr) {
++        return s;
++    }
++    std::unique_ptr<state> ns(new state(g_env_threads));
++    state * expected = nullptr;
++    if (!g_state.compare_exchange_strong(expected, ns.get(), std::memory_order_acq_rel)) {
++        return expected; // another graph created it, ns is joined by its destructor
++    }
++    std::atexit(print_stats);
++    return ns.release();
++}
++
++// release the job of owner, after the ranges that were queued have been populated
++void release(state * s, const void * owner) {
++    if (owner == nullptr || g_owner.load(std::memory_order_acquire) != owner) {
++        return; // only the graph that claimed the job releases it
++    }
++    if (s != nullptr) {
++        {
++            std::unique_lock<std::mutex> lock(s->m);
++            s->cv_idle.wait(lock, [s] { return s->busy == 0 && s->head == s->queue.size(); });
++        }
++        const uint64_t t0 = s->op_start_ns.exchange(0);
++        if (t0 != 0) {
++            s->op_ns.fetch_add(now_ns() - t0);
++        }
++        s->j.active.store(false, std::memory_order_release);
++        s->j.cv.notify_all();
++    }
++    g_owner.store(nullptr, std::memory_order_release);
++}
++
++} // namespace
++
++int ggml_cpu_moe_prefill_wanted(const struct ggml_tensor * src0, const struct ggml_tensor * ids) {
++#if !defined(__linux__)
++    return 0; // madvise(MADV_POPULATE_READ) is Linux only
++#endif
++    if (g_env_threads <= 0) {
++        return 0;
++    }
++    if (src0 == nullptr || ids == nullptr || src0->buffer == nullptr || src0->data == nullptr) {
++        return 0;
++    }
++    if (ids->ne[1] < min_tokens) {
++        return 0;
++    }
++    if (src0->ne[2] <= 1 || src0->ne[2] > max_experts) {
++        return 0;
++    }
++    // nb[2] is the byte length of one expert only for a contiguous tensor
++    if (!ggml_is_contiguous(src0)) {
++        return 0;
++    }
++    // only the experts that the loader mapped from the model files: the others are already in RAM
++    const char * name = ggml_backend_buffer_name(src0->buffer);
++    return name != nullptr && strcmp(name, "CPU_Mapped") == 0;
++}
++
++void ggml_cpu_moe_prefill_begin(const struct ggml_tensor * src0, const struct ggml_tensor * ids, const void * owner) {
++    if (owner == nullptr || ggml_cpu_moe_prefill_wanted(src0, ids) == 0) {
++        return;
++    }
++    // one graph owns the job: the begin of a second graph is a no-op and so are its wait/end calls
++    const void * expected = nullptr;
++    if (!g_owner.compare_exchange_strong(expected, owner, std::memory_order_acq_rel)) {
++        return;
++    }
++
++    state * s = nullptr;
++    try {
++        s = state_get();
++    } catch (...) {
++        g_owner.store(nullptr, std::memory_order_release);
++        return;
++    }
++
++    try {
++        job & j = s->j;
++        const int64_t n_expert = src0->ne[2];
++        const int64_t n_ids    = ids->ne[0];
++        const int64_t n_tokens = ids->ne[1];
++
++        j.base     = (const uint8_t *) src0->data;
++        j.stride   = src0->nb[2];
++        j.n_expert = n_expert;
++        j.used.assign(n_expert, 0);
++        j.done.assign(n_expert, 0);
++
++        int64_t n_used = 0;
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            for (int64_t k = 0; k < n_ids; ++k) {
++                const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + k*ids->nb[0]);
++                if (e < 0 || e >= n_expert || j.used[e] != 0) {
++                    continue;
++                }
++                j.used[e] = 1;
++                ++n_used;
++            }
++        }
++        if (n_used == 0 || j.stride == 0) {
++            release(s, owner);
++            return;
++        }
++
++        // all allocation happens before the job is published. the pieces are in ascending expert
++        // order, which is the order in which the compute threads wait for them
++        std::vector<piece> local;
++        local.reserve(n_used);
++        for (int64_t e = 0; e < n_expert; ++e) {
++            if (j.used[e] != 0) {
++                local.push_back({ &j, e });
++            }
++        }
++
++        j.active.store(true, std::memory_order_release);
++        s->op_start_ns.store(now_ns());
++        s->n_ops.fetch_add(1);
++        s->n_experts.fetch_add((uint64_t) n_used);
++        s->n_bytes.fetch_add((uint64_t) n_used * (uint64_t) j.stride);
++        {
++            std::lock_guard<std::mutex> lock(s->m);
++            s->queue.swap(local); // no allocation under the lock
++            s->head = 0;
++        }
++        s->cv_work.notify_all();
++    } catch (...) {
++        // no exception may leave this extern "C" function; release unwinds the claim
++        release(s, owner);
++    }
++}
++
++void ggml_cpu_moe_prefill_wait(int64_t expert, const void * owner) {
++    if (owner == nullptr) {
++        return;
++    }
++    state * s = g_state.load(std::memory_order_acquire);
++    if (s == nullptr || g_owner.load(std::memory_order_acquire) != owner) {
++        return;
++    }
++    job & j = s->j;
++    if (expert < 0 || expert >= j.n_expert || j.used[expert] == 0) {
++        return;
++    }
++
++    const uint64_t t0 = now_ns();
++    {
++        std::unique_lock<std::mutex> lock(j.mutex);
++        j.cv.wait(lock, [&j, expert, owner] {
++            return j.done[expert] != 0 || g_owner.load(std::memory_order_acquire) != owner;
++        });
++    }
++    s->wait_ns.fetch_add(now_ns() - t0);
++    s->n_waits.fetch_add(1);
++}
++
++void ggml_cpu_moe_prefill_end(const void * owner) {
++    if (owner == nullptr || g_owner.load(std::memory_order_acquire) != owner) {
++        return;
++    }
++    release(g_state.load(std::memory_order_acquire), owner);
++}
+diff --git a/ggml/src/ggml-cpu/moe-prefill.h b/ggml/src/ggml-cpu/moe-prefill.h
+new file mode 100644
+index 0000000..73eed8f
+--- /dev/null
++++ b/ggml/src/ggml-cpu/moe-prefill.h
+@@ -0,0 +1,37 @@
++#pragma once
++
++// populate the expert weights selected by a large ubatch before the CPU threads read them
++//
++// for ubatches larger than the MoE cache batch ceiling, the routed experts are computed on the CPU
++// from the memory mapping of the model files. the compute threads then take one major fault per
++// 4 KiB page of every selected expert, and the faults from several threads serialize on the page
++// cache lock of the file (see the comment on moe_cache_reader in llama-moe-cache.cpp). this moves
++// the population of exactly the selected expert ranges to a small pool of I/O threads, so that the
++// compute threads read resident pages only.
++//
++// enabled by LLAMA_MOE_PREFILL_IO_THREADS (default 0 = disabled, the current behaviour):
++
++#include "ggml.h"
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// true if the op reads large host experts from a mapping and the I/O pool is enabled
++int ggml_cpu_moe_prefill_wanted(const struct ggml_tensor * src0, const struct ggml_tensor * ids);
++
++// start populating the ranges of the experts that ids selects, called by the first thread of the op
++// owner is the threadpool of the graph: one graph owns the job, the begin of another graph is a no-op
++void ggml_cpu_moe_prefill_begin(const struct ggml_tensor * src0, const struct ggml_tensor * ids, const void * owner);
++
++// wait until expert e of the job of owner can be read without a major fault, a no-op for other owners
++void ggml_cpu_moe_prefill_wait(int64_t expert, const void * owner);
++
++// all threads of owner are done with the remaining ranges, release the job after the queue drained
++void ggml_cpu_moe_prefill_end(const void * owner);
++
++#ifdef __cplusplus
++}
++#endif

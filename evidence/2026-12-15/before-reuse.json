@@ -1,0 +1,156 @@
+{
+ "ttft_s": 7.5871,
+ "total_s": 18.33,
+ "prompt_tokens": 1827,
+ "completion_tokens": 32,
+ "decode_tps": 2.8861173472969273,
+ "prompt_n": 15,
+ "cache_n": 1812,
+ "text": "Skipping the 139 GB prefault at start (patch 03) cut launch-to-ready from 29 s to 2.8 s.",
+ "events": [
+  {
+   "t": 7.5871,
+   "text": "S"
+  },
+  {
+   "t": 8.1212,
+   "text": "ki"
+  },
+  {
+   "t": 8.4896,
+   "text": "pping"
+  },
+  {
+   "t": 8.8472,
+   "text": " the"
+  },
+  {
+   "t": 9.1806,
+   "text": " "
+  },
+  {
+   "t": 9.5274,
+   "text": "139"
+  },
+  {
+   "t": 9.8852,
+   "text": " GB"
+  },
+  {
+   "t": 10.2332,
+   "text": " pref"
+  },
+  {
+   "t": 10.6011,
+   "text": "ault"
+  },
+  {
+   "t": 10.9537,
+   "text": " at"
+  },
+  {
+   "t": 11.2948,
+   "text": " start"
+  },
+  {
+   "t": 11.6288,
+   "text": " ("
+  },
+  {
+   "t": 11.9837,
+   "text": "patch"
+  },
+  {
+   "t": 12.3367,
+   "text": " "
+  },
+  {
+   "t": 12.6593,
+   "text": "03"
+  },
+  {
+   "t": 12.9976,
+   "text": ")"
+  },
+  {
+   "t": 13.3456,
+   "text": " cut"
+  },
+  {
+   "t": 13.6675,
+   "text": " launch"
+  },
+  {
+   "t": 13.9952,
+   "text": "-to"
+  },
+  {
+   "t": 14.339,
+   "text": "-ready"
+  },
+  {
+   "t": 14.6581,
+   "text": " from"
+  },
+  {
+   "t": 14.9822,
+   "text": " "
+  },
+  {
+   "t": 15.3034,
+   "text": "29"
+  },
+  {
+   "t": 15.6288,
+   "text": " s"
+  },
+  {
+   "t": 15.9569,
+   "text": " to"
+  },
+  {
+   "t": 16.2883,
+   "text": " "
+  },
+  {
+   "t": 16.6405,
+   "text": "2"
+  },
+  {
+   "t": 16.9832,
+   "text": "."
+  },
+  {
+   "t": 17.3073,
+   "text": "8"
+  },
+  {
+   "t": 17.6531,
+   "text": " s"
+  },
+  {
+   "t": 17.9923,
+   "text": "."
+  }
+ ],
+ "prompt": "And which change cut the time from launch to ready?",
+ "first_turn": {
+  "ttft_s": 52.739,
+  "total_s": 73.942,
+  "prompt_tokens": 1752,
+  "completion_tokens": 61,
+  "decode_tps": 2.830914167767617,
+  "prompt_n": 1752,
+  "cache_n": 0,
+  "text": "The pinned host-RAM expert tier (patch 05, 12 GiB) gave the largest single decode speed-up, raising counting decode from 8.0 to 12.2 tok/s (+52%) and prose from 6.5 to 8.1 tok/s (+25%).",
+  "tool_call": {
+   "name": null,
+   "arguments": ""
+  }
+ },
+ "check": {
+  "pass": true,
+  "detail": "1812 of 1827 prompt tokens reused"
+ },
+ "kind": "reuse"
+}

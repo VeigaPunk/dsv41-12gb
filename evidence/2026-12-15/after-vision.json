@@ -1,0 +1,82 @@
+{
+ "ttft_s": 17.4169,
+ "total_s": 19.504,
+ "prompt_tokens": 224,
+ "completion_tokens": 17,
+ "decode_tps": 7.655425471801479,
+ "prompt_n": 224,
+ "cache_n": 0,
+ "text": "The left half of the image is red, and the right half is blue.",
+ "events": [
+  {
+   "t": 17.4169,
+   "text": "The"
+  },
+  {
+   "t": 17.6285,
+   "text": " left"
+  },
+  {
+   "t": 17.8018,
+   "text": " half"
+  },
+  {
+   "t": 17.9356,
+   "text": " of"
+  },
+  {
+   "t": 18.0575,
+   "text": " the"
+  },
+  {
+   "t": 18.1591,
+   "text": " image"
+  },
+  {
+   "t": 18.2622,
+   "text": " is"
+  },
+  {
+   "t": 18.4017,
+   "text": " red"
+  },
+  {
+   "t": 18.5785,
+   "text": ","
+  },
+  {
+   "t": 18.7222,
+   "text": " and"
+  },
+  {
+   "t": 18.8862,
+   "text": " the"
+  },
+  {
+   "t": 19.002,
+   "text": " right"
+  },
+  {
+   "t": 19.1237,
+   "text": " half"
+  },
+  {
+   "t": 19.1952,
+   "text": " is"
+  },
+  {
+   "t": 19.2751,
+   "text": " blue"
+  },
+  {
+   "t": 19.3738,
+   "text": "."
+  }
+ ],
+ "prompt": "What colour is the left half of this image, and what colour is the right half?",
+ "check": {
+  "pass": true,
+  "detail": "The left half of the image is red, and the right half is blue."
+ },
+ "kind": "vision"
+}

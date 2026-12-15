@@ -1,0 +1,56 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 4c55b69..bfd546a 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1028,7 +1028,21 @@ struct llama_moe_cache::impl {
+         size_t bytes  = 0;
+     };
+ 
+-    static constexpr int64_t max_batch = 32;
++    // the largest ubatch whose selected experts are looked up and copied into the cache within the graph
++    // LLAMA_MOE_CACHE_MAX_BATCH raises it; the slot check in get_slot_map still caps an ubatch at
++    // n_slots/n_expert_used tokens, and every extra token needs n_expert_used more slots, each one
++    // the bytes of one expert of every tensor of the group (see alloc_size and the slot log of the ctor)
++    static int64_t max_batch() {
++        static const int64_t v = []() -> int64_t {
++            const char * env = getenv("LLAMA_MOE_CACHE_MAX_BATCH");
++            if (env == nullptr || *env == '\0') {
++                return 32;
++            }
++            const long n = strtol(env, nullptr, 10);
++            return n > 0 ? (int64_t) n : 32;
++        }();
++        return v;
++    }
+ 
+     // tokens per ubatch that look up and fill the cache within the graph (see build_lookup)
+     static constexpr int64_t max_in_graph = 8;
+@@ -1444,6 +1458,10 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        if (max_batch() != 32) {
++            LLAMA_LOG_INFO("%s: batch ceiling = %d tokens (LLAMA_MOE_CACHE_MAX_BATCH)\n", __func__, (int) max_batch());
++        }
++
+         if (!no_alloc) {
+             const auto mappings = model.get_mappings();
+ 
+@@ -1773,7 +1791,7 @@ struct llama_moe_cache::impl {
+         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+         // the scheduler only reads host experts, the others always use the cache, even with 0 tokens (no outputs in the last layer)
+         const bool host = groups[l.ig].host;
+-        if ((n_tokens == 0 && host) || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
++        if ((n_tokens == 0 && host) || n_tokens > max_batch() || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+             return nullptr;
+         }
+         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
+@@ -2041,7 +2059,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     auto skip = [&]() -> llama_moe_cache_lookup {
+         if (needs_cache) {
+             throw std::runtime_error(format("layer %d: experts not in host memory need the MoE cache: a ubatch of at most %d tokens, a cache that holds its experts and a device that runs the lookup",
+-                il, (int) impl::max_batch));
++                il, (int) impl::max_batch()));
+         }
+         return {};
+     };

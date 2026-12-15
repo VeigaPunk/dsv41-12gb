@@ -1,0 +1,66 @@
+{
+ "ttft_s": 25.6675,
+ "total_s": 30.734,
+ "prompt_tokens": 322,
+ "completion_tokens": 58,
+ "decode_tps": 8.625438081460453,
+ "prompt_n": 322,
+ "cache_n": 0,
+ "text": "",
+ "events": [
+  {
+   "t": 25.6675,
+   "text": "{"
+  },
+  {
+   "t": 26.8566,
+   "text": "\"pattern\":\""
+  },
+  {
+   "t": 26.9533,
+   "text": "TODO"
+  },
+  {
+   "t": 27.4446,
+   "text": "\""
+  },
+  {
+   "t": 28.6612,
+   "text": ",\"path\":\""
+  },
+  {
+   "t": 28.7852,
+   "text": "/"
+  },
+  {
+   "t": 28.8914,
+   "text": "s"
+  },
+  {
+   "t": 28.9981,
+   "text": "rv"
+  },
+  {
+   "t": 29.1178,
+   "text": "/app"
+  },
+  {
+   "t": 29.2352,
+   "text": "/src"
+  },
+  {
+   "t": 29.7006,
+   "text": "\""
+  },
+  {
+   "t": 30.2124,
+   "text": "}"
+  }
+ ],
+ "prompt": "Use the search_files tool to find every TODO comment under /srv/app/src. Do not answer from memory.",
+ "check": {
+  "pass": true,
+  "detail": "search_files({\"pattern\":\"TODO\",\"path\":\"/srv/app/src\"})"
+ },
+ "kind": "tool"
+}

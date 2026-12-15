@@ -1,0 +1,38 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 5f158b6..a893e84 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -681,6 +681,16 @@ void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+ // llama_mmap
+ 
+ #if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
++// LLAMA_MMAP_NO_POPULATE=1 skips the start-up populate of the model mappings: the pages of the
++// weights that the load does not read stay unmapped until the graph reads them
++static bool mmap_no_populate() {
++    static const bool v = []() {
++        const char * env = getenv("LLAMA_MMAP_NO_POPULATE");
++        return env != nullptr && *env != '\0' && strcmp(env, "0") != 0;
++    }();
++    return v;
++}
++
+ // merge `ranges` and return their complement within [0, limit)
+ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t limit) {
+     llama_mmap::ranges res;
+@@ -711,6 +721,7 @@ struct llama_mmap::impl {
+         size = file->size();
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
++        if (mmap_no_populate()) { prefetch = 0; }
+         if (numa) { prefetch = 0; }
+ #ifdef __linux__
+         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+@@ -819,6 +830,8 @@ struct llama_mmap::impl {
+ 
+         size = file->size();
+ 
++        if (mmap_no_populate()) { prefetch = 0; }
++
+         HANDLE hFile = (HANDLE) _get_osfhandle(file->file_id());
+ 
+         hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);

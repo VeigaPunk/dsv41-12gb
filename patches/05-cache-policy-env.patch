@@ -1,0 +1,143 @@
+diff --git i/src/llama-moe-cache.cpp w/src/llama-moe-cache.cpp
+index 4c55b69..10cfa5a 100644
+--- i/src/llama-moe-cache.cpp
++++ w/src/llama-moe-cache.cpp
+@@ -48,8 +48,10 @@ namespace {
+ // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
+ // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
+ struct moe_cache_lru {
+-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
+-    static constexpr float crf_half_life = 128.0f; // tokens
++    // the device lru tensor holds the head and the tail of each class, a warp searches one class per lane
++    static constexpr int   max_class = 16; // the CUDA kernels support n_class <= WARP_SIZE, and the victim score shifts by n_class - 1
++    static int             n_class;        // LLAMA_MOE_CACHE_POLICY_CLASSES, 8 by default
++    static float           crf_half_life;  // LLAMA_MOE_CACHE_CRF_HALF_LIFE, 128 by default
+     static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
+ 
+     int32_t n_expert = 0;
+@@ -64,8 +66,8 @@ struct moe_cache_lru {
+     // one LRU list per class, the head is the least recently used end
+     std::vector<int32_t> prev;    // [n_slots] -1 at the ends
+     std::vector<int32_t> next;    // [n_slots]
+-    int32_t head[n_class];
+-    int32_t tail[n_class];
++    int32_t head[max_class];
++    int32_t tail[max_class];
+     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
+     int32_t n_filled = 0;         // slots that hold an expert
+ 
+@@ -79,8 +81,73 @@ struct moe_cache_lru {
+     std::vector<int32_t> misses;
+     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
+ 
++    // LLAMA_MOE_CACHE_POLICY_CLASSES and LLAMA_MOE_CACHE_CRF_HALF_LIFE, read once per model load
++    static bool parse_int(const char * s, long lo, long hi, long & out) {
++        char * end = nullptr;
++        errno = 0;
++        const long v = std::strtol(s, &end, 10);
++        if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) {
++            return false;
++        }
++        out = v;
++        return true;
++    }
++
++    static bool parse_float(const char * s, double lo, double hi, double & out) {
++        char * end = nullptr;
++        errno = 0;
++        const double v = std::strtod(s, &end);
++        if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v) || v <= lo || v > hi) {
++            return false;
++        }
++        out = v;
++        return true;
++    }
++
++    static void configure() {
++        const char * env_classes = std::getenv("LLAMA_MOE_CACHE_POLICY_CLASSES");
++        const char * env_half    = std::getenv("LLAMA_MOE_CACHE_CRF_HALF_LIFE");
++        int   n = n_class;
++        float h = crf_half_life;
++        bool  changed = false;
++
++        if (env_classes != nullptr && *env_classes != '\0') {
++            long v = 0;
++            if (parse_int(env_classes, 1, max_class, v)) {
++                n = (int) v;
++                changed = true;
++            } else {
++                LLAMA_LOG_WARN("%s: invalid LLAMA_MOE_CACHE_POLICY_CLASSES='%s', expected an integer in [1, %d], using %d\n",
++                    __func__, env_classes, max_class, n);
++            }
++        }
++        if (env_half != nullptr && *env_half != '\0') {
++            double v = 0.0;
++            if (parse_float(env_half, 1e-3, 1e6, v)) {
++                h = (float) v;
++                changed = true;
++            } else {
++                LLAMA_LOG_WARN("%s: invalid LLAMA_MOE_CACHE_CRF_HALF_LIFE='%s', expected a finite value in (0, 1e6], using %.1f\n",
++                    __func__, env_half, h);
++            }
++        }
++        // the device decay table stores the decay for d < n_decay and 0 from n_decay on: the largest CRF, 2^n_class,
++        // times the decay at n_decay must round to 0, or the device classes and the host classes diverge
++        if (!(std::fma(std::ldexp(1.0f, n), std::exp2(-(float) n_decay/h), 1.0f) == 1.0f)) {
++            LLAMA_LOG_WARN("%s: %d frequency classes with a half-life of %.1f tokens do not fit the device decay table of %d tokens, using %d classes and %.1f tokens\n",
++                __func__, n, h, n_decay, 8, 128.0);
++            n = 8;
++            h = 128.0f;
++        }
++        n_class       = n;
++        crf_half_life = h;
++        if (changed) {
++            LLAMA_LOG_INFO("%s: %d frequency classes, CRF half-life %.1f tokens (LLAMA_MOE_CACHE_POLICY_CLASSES, LLAMA_MOE_CACHE_CRF_HALF_LIFE)\n",
++                __func__, n_class, crf_half_life);
++        }
++    }
++
+     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
+         this->n_expert = n_expert;
+         this->n_slots  = n_slots;
+         this->empty    = n_slots;
+@@ -92,7 +159,7 @@ struct moe_cache_lru {
+             prev[s] = s - 1;
+             next[s] = s + 1 < n_slots ? s + 1 : -1;
+         }
+-        for (int c = 0; c < n_class; ++c) {
++        for (int c = 0; c < max_class; ++c) {
+             head[c] = -1;
+             tail[c] = -1;
+         }
+@@ -340,6 +407,9 @@ struct moe_cache_lru {
+     }
+ };
+ 
++int   moe_cache_lru::n_class       = 8;
++float moe_cache_lru::crf_half_life = 128.0f;
++
+ using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
+ 
+ // gate, up, down or gate_up, down
+@@ -1071,6 +1141,9 @@ struct llama_moe_cache::impl {
+ 
+     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
++        // LLAMA_MOE_CACHE_POLICY_CLASSES / LLAMA_MOE_CACHE_CRF_HALF_LIFE, before any group sizes its n_class lists
++        moe_cache_lru::configure();
++
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -1662,8 +1735,8 @@ struct llama_moe_cache::impl {
+             p = std::copy(lru.prev.begin(),    lru.prev.end(),    p);
+             p = std::copy(lru.next.begin(),    lru.next.end(),    p);
+             p = std::copy(lru.list_of.begin(), lru.list_of.end(), p);
+-            p = std::copy(std::begin(lru.head), std::end(lru.head), p);
+-            p = std::copy(std::begin(lru.tail), std::end(lru.tail), p);
++            p = std::copy(lru.head, lru.head + moe_cache_lru::n_class, p);
++            p = std::copy(lru.tail, lru.tail + moe_cache_lru::n_class, p);
+             *p = lru.n_filled;
+ 
+             ggml_backend_tensor_set(g.dev.map,      map.data(),          0, ggml_nbytes(g.dev.map));

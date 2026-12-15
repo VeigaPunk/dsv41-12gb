@@ -1,0 +1,51 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 4c55b69..e383412 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -487,9 +487,12 @@ struct moe_cache_reader {
+         size_t          size;
+     };
+ 
+-    static constexpr int32_t n_threads = 8;
+-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+-    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
++    // the pool size, the staging slot size and the slot count are overridable at startup:
++    // LLAMA_MOE_CACHE_READER_THREADS, LLAMA_MOE_CACHE_READER_SLOTS, LLAMA_MOE_CACHE_READER_SLOT_MIB
++    // the defaults are unchanged: 8 threads, 2 MiB per read, 4 slots per thread
++    int32_t n_threads = 8;
++    size_t  slot_size = 2ull*1024*1024; // per read
++    int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
+ 
+ #ifdef _WIN32
+     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
+@@ -548,7 +551,30 @@ struct moe_cache_reader {
+     size_t n_taken = 0;
+     bool   stop    = false;
+ 
++    // an integer environment variable, validated: unset or invalid keeps def
++    static int32_t env_int(const char * name, int32_t def, int32_t lo, int32_t hi) {
++        const char * s = getenv(name);
++        if (s == nullptr || *s == '\0') {
++            return def;
++        }
++        char * end = nullptr;
++        errno = 0;
++        const long v = std::strtol(s, &end, 10);
++        if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi) {
++            LLAMA_LOG_WARN("%s: ignoring %s=%s, it is not an integer in %d..%d\n", __func__, name, s, lo, hi);
++            return def;
++        }
++        LLAMA_LOG_INFO("%s: %s = %ld\n", __func__, name, v);
++        return (int32_t) v;
++    }
++
+     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
++        // the values are validated and logged at INFO before any use, the defaults keep the constants of this struct
++        n_threads = env_int("LLAMA_MOE_CACHE_READER_THREADS", n_threads, 1, 64);
++        n_slots   = env_int("LLAMA_MOE_CACHE_READER_SLOTS", 4*n_threads, 1, 1024);
++        slot_size = (size_t) env_int("LLAMA_MOE_CACHE_READER_SLOT_MIB", 2, 1, 256)*1024*1024;
++        LLAMA_LOG_INFO("%s: %d reader threads, %d staging slots of %.2f MiB, %.2f MiB of pinned staging per device\n",
++            __func__, n_threads, n_slots, slot_size/1024.0/1024.0, (double) n_slots*slot_size/1024.0/1024.0);
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
