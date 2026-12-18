@@ -1,0 +1,464 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 4c55b69..c5dbeca 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -17,6 +17,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <fstream>
++#include <list>
+ #include <mutex>
+ #include <sstream>
+ #include <stdexcept>
+@@ -477,6 +478,266 @@ static size_t llama_moe_cache_mem_available() {
+ #endif
+ }
+ 
++// a second tier of whole experts in pinned host memory, between the device cache and the model files
++// the O_DIRECT reader writes the exact bytes it read into it (see moe_cache_reader::upload), and a miss of the device cache
++// is uploaded from it instead of being read from the disk (LLAMA_MOE_CACHE_RAM_MIB, disabled by default)
++// every method runs on the thread that calls moe_cache_reader::upload(), which is the thread that runs the graph
++struct moe_cache_ram {
++    static constexpr size_t alignment = 4096; // of the chunks in the arena
++
++    struct entry {
++        size_t   off    = 0; // in the arena
++        size_t   size   = 0; // in the arena, the chunks padded to alignment
++        size_t   n_data = 0; // bytes of the tensors
++        std::vector<size_t> chunk; // offset of the data of each tensor in the entry
++        std::list<uint64_t>::iterator lru;
++        uint64_t burst = 0; // the copy() that used the entry last, that copy() does not evict it
++    };
++
++    struct pending {
++        size_t off    = 0;
++        size_t size   = 0;
++        size_t n_data = 0;
++        std::vector<size_t> chunk;
++        std::vector<size_t> bytes;
++        std::vector<size_t> got; // bytes received for each tensor
++
++        bool complete() const {
++            if (bytes.empty()) {
++                return false;
++            }
++            for (size_t i = 0; i < bytes.size(); ++i) {
++                if (got[i] != bytes[i]) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    };
++
++    struct block {
++        size_t off;
++        size_t size;
++    };
++
++    ggml_backend_buffer_ptr buf;
++    uint8_t * base   = nullptr;
++    size_t    budget = 0; // bytes of the arena
++    size_t    used   = 0; // bytes of the entries and of the pending inserts
++    bool      ok     = false;
++
++    std::unordered_map<uint64_t, entry>   entries;
++    std::list<uint64_t>                   lru; // front: most recently used
++    std::unordered_map<uint64_t, pending> pend;
++    std::vector<block>                    free_blocks; // sorted by off, adjacent blocks merged
++
++    uint64_t burst = 0;
++
++    size_t n_hits   = 0;
++    size_t n_misses = 0;
++    size_t n_evict  = 0;
++    size_t bytes_served   = 0;
++    size_t bytes_inserted = 0;
++
++    static uint64_t key_of(int32_t il, int32_t e) {
++        return ((uint64_t) (uint32_t) il << 32) | (uint32_t) e;
++    }
++
++    moe_cache_ram(ggml_backend_dev_t dev, size_t mib) {
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
++        if (buft == nullptr) {
++            LLAMA_LOG_WARN("%s: the device has no host buffer type, the RAM tier is disabled\n", __func__);
++            return;
++        }
++        if (mib > SIZE_MAX/(1024*1024)) {
++            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_RAM_MIB=%zu is too large, the RAM tier is disabled\n", __func__, mib);
++            return;
++        }
++        const size_t size     = mib*1024*1024;
++        const size_t max_size = ggml_backend_buft_get_max_size(buft);
++        if (max_size < alignment || size > max_size - alignment) {
++            LLAMA_LOG_WARN("%s: %.2f MiB of pinned host memory is more than the device supports, the RAM tier is disabled\n", __func__, size/1024.0/1024.0);
++            return;
++        }
++        buf.reset(ggml_backend_buft_alloc_buffer(buft, size + alignment));
++        uint8_t * raw = buf != nullptr ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
++        if (raw == nullptr) {
++            LLAMA_LOG_WARN("%s: cannot allocate %.2f MiB of pinned host memory, the RAM tier is disabled\n", __func__, size/1024.0/1024.0);
++            return;
++        }
++        base = (uint8_t *) GGML_PAD((uintptr_t) raw, alignment);
++        if (base + size > raw + ggml_backend_buffer_get_size(buf.get())) {
++            LLAMA_LOG_WARN("%s: the pinned host buffer is too small, the RAM tier is disabled\n", __func__);
++            buf.reset();
++            base = nullptr;
++            return;
++        }
++        budget = size;
++        free_blocks.push_back({ 0, budget });
++        ok = true;
++        LLAMA_LOG_INFO("%s: RAM tier: %.2f MiB of pinned host memory for whole experts of all their tensors, LRU eviction (LLAMA_MOE_CACHE_RAM_MIB)\n",
++            __func__, budget/1024.0/1024.0);
++    }
++
++    bool alloc(size_t size, size_t & off) {
++        for (size_t i = 0; i < free_blocks.size(); ++i) {
++            block & b = free_blocks[i];
++            if (b.size < size) {
++                continue;
++            }
++            off = b.off;
++            if (b.size == size) {
++                free_blocks.erase(free_blocks.begin() + i);
++            } else {
++                b.off  += size;
++                b.size -= size;
++            }
++            return true;
++        }
++        return false;
++    }
++
++    void release(size_t off, size_t size) {
++        auto it = std::lower_bound(free_blocks.begin(), free_blocks.end(), off, [](const block & b, size_t o) { return b.off < o; });
++        it = free_blocks.insert(it, { off, size });
++        if (it + 1 != free_blocks.end() && it->off + it->size == (it + 1)->off) {
++            it->size += (it + 1)->size;
++            free_blocks.erase(it + 1);
++        }
++        if (it != free_blocks.begin()) {
++            auto prev = it - 1;
++            if (prev->off + prev->size == it->off) {
++                prev->size += it->size;
++                free_blocks.erase(it);
++            }
++        }
++    }
++
++    // the eviction policy: the least recently used committed entry that this copy() does not use, changed here only
++    bool evict_one() {
++        for (auto it = lru.end(); it != lru.begin(); ) {
++            --it;
++            const auto e = entries.find(*it);
++            GGML_ASSERT(e != entries.end());
++            if (e->second.burst == burst) {
++                continue;
++            }
++            release(e->second.off, e->second.size);
++            used -= e->second.size;
++            n_evict++;
++            lru.erase(e->second.lru);
++            entries.erase(e);
++            return true;
++        }
++        return false;
++    }
++
++    bool reserve(size_t size, size_t & off) {
++        if (size == 0 || size > budget) {
++            return false;
++        }
++        while (!alloc(size, off)) {
++            if (!evict_one()) {
++                return false;
++            }
++        }
++        used += size;
++        return true;
++    }
++
++    // a miss of the device cache that the tier serves, the least recently used entry moves to the front
++    entry * lookup(int32_t il, int32_t e) {
++        const auto it = entries.find(key_of(il, e));
++        if (it == entries.end()) {
++            n_misses++;
++            return nullptr;
++        }
++        entry & en = it->second;
++        en.burst = burst;
++        lru.splice(lru.begin(), lru, en.lru);
++        n_hits++;
++        bytes_served += en.n_data;
++        return &en;
++    }
++
++    // reserve the space of an expert that is about to be read, sink() fills it, end_burst() commits it if it is complete
++    void begin(int32_t il, int32_t e, const std::vector<size_t> & bytes) {
++        const uint64_t key = key_of(il, e);
++        if (pend.find(key) != pend.end()) {
++            return; // selected more than once, the first read fills it
++        }
++        pending p;
++        size_t off = 0;
++        for (size_t n : bytes) {
++            p.chunk.push_back(off);
++            p.bytes.push_back(n);
++            p.got.push_back(0);
++            p.n_data += n;
++            off += GGML_PAD(n, alignment);
++        }
++        p.size = off;
++        if (!reserve(p.size, p.off)) {
++            return;
++        }
++        pend.emplace(key, std::move(p));
++    }
++
++    // the write-through of the bytes that the reader read for one range, on the thread that owns the staging slots
++    // off is the offset of the bytes in the range, which covers experts [expert0, expert0 + size/expert_size)
++    void sink(int32_t il, int32_t expert0, size_t expert_size, int32_t tensor, size_t off, const uint8_t * data, size_t size) {
++        if (expert_size == 0) {
++            return;
++        }
++        while (size > 0) {
++            const size_t rel = off % expert_size;
++            const size_t n   = std::min(size, expert_size - rel);
++            const auto it = pend.find(key_of(il, expert0 + (int32_t) (off / expert_size)));
++            if (it != pend.end()) {
++                pending & p = it->second;
++                if ((size_t) tensor < p.bytes.size() && rel + n <= p.bytes[tensor]) {
++                    memcpy(base + p.off + p.chunk[tensor] + rel, data, n);
++                    p.got[tensor] = std::max(p.got[tensor], rel + n);
++                }
++            }
++            data += n;
++            off  += n;
++            size -= n;
++        }
++    }
++
++    // the misses read completely become entries, the others (a failed read, a range outside the mappings) are dropped
++    void end_burst() {
++        for (auto & [key, p] : pend) {
++            if (!p.complete()) {
++                release(p.off, p.size);
++                used -= p.size;
++                continue;
++            }
++            const size_t n_data = p.n_data;
++            entry en;
++            en.off    = p.off;
++            en.size   = p.size;
++            en.n_data = n_data;
++            en.chunk  = std::move(p.chunk);
++            en.burst  = burst;
++            en.lru    = lru.insert(lru.begin(), key);
++            const auto res = entries.emplace(key, std::move(en));
++            GGML_ASSERT(res.second);
++            bytes_inserted += n_data;
++        }
++        pend.clear();
++    }
++
++    void begin_burst() {
++        burst++;
++    }
++
++    const uint8_t * data(const entry * e, size_t tensor) const {
++        GGML_ASSERT(tensor < e->chunk.size());
++        return base + e->off + e->chunk[tensor];
++    }
++};
++
+ // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+ // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
+ struct moe_cache_reader {
+@@ -485,6 +746,12 @@ struct moe_cache_reader {
+         size_t          offs; // in dst
+         const uint8_t * src;  // in a mapping
+         size_t          size;
++        // the whole experts this range reads are also written through to the RAM tier, from this thread
++        moe_cache_ram * ram = nullptr;
++        int32_t         ram_il = -1;
++        int32_t         ram_expert0 = 0;
++        int32_t         ram_tensor = 0;
++        size_t          ram_expert_size = 0;
+     };
+ 
+     // the pool size, the staging slot size and the slot count are overridable at startup:
+@@ -518,6 +785,8 @@ struct moe_cache_reader {
+         const uint8_t * src;
+         size_t          skew;   // of src in buf
+         size_t          n;      // bytes uploaded
++        size_t          range_off; // of the piece in its range
++        const range   * r;         // the range, for the write-through to the RAM tier
+     };
+ 
+     struct slot {
+@@ -744,7 +1013,7 @@ struct moe_cache_reader {
+                 const size_t n      = std::min(r.size - done, slot_size - skew);
+                 const size_t n_read = GGML_PAD(skew + n, f->align);
+                 const size_t start  = offs - skew;
+-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
++                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n, done, &r });
+                 done += n;
+             }
+         }
+@@ -793,6 +1062,10 @@ struct moe_cache_reader {
+                 }
+                 s.busy = true;
+                 bytes += p.n;
++                // after the upload is enqueued, the bytes the read produced are also kept in the RAM tier
++                if (p.r != nullptr && p.r->ram != nullptr) {
++                    p.r->ram->sink(p.r->ram_il, p.r->ram_expert0, p.r->ram_expert_size, p.r->ram_tensor, p.range_off, p.buf + p.skew, p.n);
++                }
+             } else {
+                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+             }
+@@ -1054,6 +1327,7 @@ struct llama_moe_cache::impl {
+     int32_t  n_zero    = 0; // zero slots per group
+ 
+     std::unique_ptr<moe_cache_reader> reader;
++    std::unique_ptr<moe_cache_ram> ram; // LLAMA_MOE_CACHE_RAM_MIB: the second tier of whole experts, off by default
+     std::vector<moe_cache_reader::range> uploads;
+     moe_cache_pins pins;
+     std::vector<uint8_t> staging; // see read_upload
+@@ -1513,6 +1787,33 @@ struct llama_moe_cache::impl {
+                     }
+                 }
+             }
++
++            // LLAMA_MOE_CACHE_RAM_MIB: a second tier of whole experts in pinned host memory, filled by the direct I/O reader
++            const char * env_ram = getenv("LLAMA_MOE_CACHE_RAM_MIB");
++            if (env_ram != nullptr && *env_ram != '\0') {
++                char * end = nullptr;
++                errno = 0;
++                const bool digits   = env_ram[0] >= '0' && env_ram[0] <= '9';
++                const long long mib = std::strtoll(env_ram, &end, 10);
++                if (!digits || errno != 0 || end == env_ram || *end != '\0' || mib <= 0 || mib > 65536) {
++                    LLAMA_LOG_WARN("%s: invalid LLAMA_MOE_CACHE_RAM_MIB '%s' (an integer 1..65536), the RAM tier is disabled\n", __func__, env_ram);
++                } else if (reader == nullptr) {
++                    LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_RAM_MIB needs the direct I/O reader, the RAM tier is disabled\n", __func__);
++                } else if (devices.size() > 1) {
++                    LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_RAM_MIB supports one GPU only, the RAM tier is disabled\n", __func__);
++                } else {
++                    ram = std::make_unique<moe_cache_ram>(ggml_backend_get_device(devices[0].backend), (size_t) mib);
++                    if (!ram->ok) {
++                        ram.reset();
++                    }
++                    for (const group & g : groups) {
++                        if (ram && g.dev.ok) {
++                            LLAMA_LOG_WARN("%s: the groups that fill the cache within the graph do not use the RAM tier\n", __func__);
++                            break;
++                        }
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -1899,6 +2200,11 @@ struct llama_moe_cache::impl {
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
+ 
++        // the uploads from the tier of the previous copy() are done, the entries that copy() used may be evicted
++        if (ram) {
++            ram->begin_burst();
++        }
++
+         if (trace != nullptr) {
+             write_trace(il, n_used);
+         }
+@@ -1926,6 +2232,29 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        // the misses of the device cache look up the whole experts of the layer in the RAM tier first
++        // a hit is uploaded from the tier, a miss is read from the disk and written through to the tier
++        const bool ram_ready = ram && g.host && reader && reader->ok &&
++            std::none_of(l.experts.begin(), l.experts.end(), [&](const ggml_tensor * t) { return pins.has(t); });
++        std::vector<size_t> ram_sizes;
++        std::vector<const moe_cache_ram::entry *> ram_hits;
++        if (ram_ready) {
++            ram_sizes.reserve(l.experts.size());
++            for (const ggml_tensor * t : l.experts) {
++                ram_sizes.push_back(t->nb[2]);
++            }
++            ram_hits.assign(fills.size(), nullptr);
++            for (size_t i = 0; i < fills.size(); ++i) {
++                ram_hits[i] = ram->lookup(il, fills[i].expert);
++            }
++            // the space of the misses is reserved before any tier memory feeds the stream, evicting the least recently used entries
++            for (size_t i = 0; i < fills.size(); ++i) {
++                if (ram_hits[i] == nullptr) {
++                    ram->begin(il, fills[i].expert, ram_sizes);
++                }
++            }
++        }
++
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+         size_t bytes = 0;
+         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+@@ -1943,7 +2272,24 @@ struct llama_moe_cache::impl {
+                 } else {
+                     const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
+                     if (use_reader) {
+-                        uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
++                        // the experts of the RAM tier are uploaded from it, the others are read from the disk
++                        for (size_t j = 0; j < n; ) {
++                            const bool hit = ram_ready && ram_hits[i + j] != nullptr;
++                            size_t m = j + 1;
++                            while (m < n && (ram_ready && ram_hits[i + m] != nullptr) == hit) {
++                                m++;
++                            }
++                            if (hit) {
++                                for (size_t q = j; q < m; ++q) {
++                                    ggml_backend_tensor_set_async(backend, bank, ram->data(ram_hits[i + q], ip), fills[i + q].slot*expert_size, expert_size);
++                                }
++                            } else {
++                                uploads.push_back({ bank, fills[i + j].slot*expert_size,
++                                    (const uint8_t *) w->data + fills[i + j].expert*expert_size, (m - j)*expert_size,
++                                    ram_ready ? ram.get() : nullptr, il, fills[i + j].expert, (int32_t) ip, expert_size });
++                            }
++                            j = m;
++                        }
+                     } else {
+                         ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
+                     }
+@@ -1965,6 +2311,9 @@ struct llama_moe_cache::impl {
+             reader->upload(backend, uploads);
+             uploads.clear();
+         }
++        if (ram_ready) {
++            ram->end_burst();
++        }
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+@@ -2007,6 +2356,13 @@ struct llama_moe_cache::impl {
+         if (reader) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+         }
++        if (ram) {
++            const size_t n = ram->n_hits + ram->n_misses;
++            LLAMA_LOG_INFO("llama_moe_cache: RAM tier: hits = %zu, misses = %zu, hit rate = %.2f%%, %.2f MiB served from RAM, %.2f MiB inserted, %zu evictions, %zu entries, %.2f of %.2f MiB used\n",
++                ram->n_hits, ram->n_misses, n > 0 ? 100.0*ram->n_hits/n : 0.0,
++                ram->bytes_served/1024.0/1024.0, ram->bytes_inserted/1024.0/1024.0, ram->n_evict, ram->entries.size(),
++                ram->used/1024.0/1024.0, ram->budget/1024.0/1024.0);
++        }
+     }
+ };
+ 
+@@ -2221,5 +2577,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+             res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
+         }
+     }
++    if (pimpl->ram && pimpl->ram->buf) {
++        res[ggml_backend_buffer_get_type(pimpl->ram->buf.get())] += ggml_backend_buffer_get_size(pimpl->ram->buf.get());
++    }
+     return res;
+ }

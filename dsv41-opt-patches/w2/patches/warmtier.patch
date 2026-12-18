@@ -1,0 +1,328 @@
+diff --git i/src/llama-moe-cache.cpp w/src/llama-moe-cache.cpp
+index b10bcd4..d1ca4bf 100644
+--- i/src/llama-moe-cache.cpp
++++ w/src/llama-moe-cache.cpp
+@@ -614,6 +614,7 @@ struct moe_cache_ram {
+     std::unordered_map<uint64_t, entry>   entries;
+     std::list<uint64_t>                   lru; // front: most recently used
+     std::unordered_map<uint64_t, pending> pend;
++    std::vector<uint64_t>                 order; // the keys of pend, in begin() order, so that end_burst() lists them in a known order
+ 
+     uint64_t burst = 0;
+ 
+@@ -712,6 +713,7 @@ struct moe_cache_ram {
+         entries.clear();
+         lru.clear();
+         pend.clear();
++        order.clear();
+         arenas.clear();
+         pinned = 0;
+         used   = 0;
+@@ -841,6 +843,7 @@ struct moe_cache_ram {
+             return;
+         }
+         pend.emplace(key, std::move(p));
++        order.push_back(key);
+     }
+ 
+     // the write-through of the bytes that the reader read for one range, on the thread that owns the staging slots
+@@ -869,7 +872,10 @@ struct moe_cache_ram {
+ 
+     // the misses read completely become entries, the others (a failed or missing read) are dropped
+     void end_burst() {
+-        for (auto & [key, p] : pend) {
++        for (uint64_t key : order) {
++            const auto it = pend.find(key);
++            GGML_ASSERT(it != pend.end());
++            pending & p = it->second;
+             if (!p.complete()) {
+                 release(p.arena, p.off, p.size);
+                 used -= p.size;
+@@ -889,6 +895,7 @@ struct moe_cache_ram {
+             bytes_inserted += n_data;
+         }
+         pend.clear();
++        order.clear();
+     }
+ 
+     // a failed direct read makes the bytes of this burst incomplete: none of its entries is published
+@@ -898,6 +905,7 @@ struct moe_cache_ram {
+             used -= p.size;
+         }
+         pend.clear();
++        order.clear();
+     }
+ 
+     void begin_burst() {
+@@ -1209,21 +1217,28 @@ struct moe_cache_reader {
+ 
+     // the fast path: no tier metadata is built and no branch is taken per piece
+     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+-        upload_impl<false>(backend, ranges, nullptr);
++        upload_impl<false, true>(backend, ranges, nullptr);
+     }
+ 
+     // the tier path: the same reads, the bytes of each piece are also written through to the RAM tier
+     void upload_tier(ggml_backend_t backend, const std::vector<range> & ranges, const std::vector<tier_range> & tranges) {
+-        upload_impl<true>(backend, ranges, &tranges);
++        upload_impl<true, true>(backend, ranges, &tranges);
++    }
++
++    // the startup preload: the same reads as a miss, written through to the RAM tier, without an upload (see impl::preload_ram)
++    void preload(ggml_backend_t backend, const std::vector<range> & ranges, const std::vector<tier_range> & tranges) {
++        upload_impl<true, false>(backend, ranges, &tranges);
+     }
+ 
+     // the ranges outside of the mappings with direct I/O are uploaded from their source
+-    template <bool tier>
++    template <bool tier, bool up>
+     void upload_impl(ggml_backend_t backend, const std::vector<range> & ranges, const std::vector<tier_range> * tranges) {
+         const auto it = stages.find(backend);
+         if (!ok || it == stages.end()) {
+-            for (const range & r : ranges) {
+-                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++            if constexpr (up) {
++                for (const range & r : ranges) {
++                    ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++                }
+             }
+             return;
+         }
+@@ -1239,7 +1254,9 @@ struct moe_cache_reader {
+             const range & r = ranges[ir];
+             const file * f = find(r.src, r.size);
+             if (f == nullptr) {
+-                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++                if constexpr (up) {
++                    ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
++                }
+                 continue;
+             }
+             for (size_t done = 0; done < r.size; ) {
+@@ -1293,18 +1310,20 @@ struct moe_cache_reader {
+                 }
+             }
+             if (p.buf != nullptr && state[i] == 1) {
+-                ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+-                slot & s = st.slots[(st.next + i) % st.slots.size()];
+-                if (s.event) {
+-                    ggml_backend_event_record(s.event, backend);
++                if constexpr (up) {
++                    ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
++                    slot & s = st.slots[(st.next + i) % st.slots.size()];
++                    if (s.event) {
++                        ggml_backend_event_record(s.event, backend);
++                    }
++                    s.busy = true;
+                 }
+-                s.busy = true;
+                 bytes += p.n;
+                 if constexpr (tier) {
+                     const tier_piece & tp = tier_pieces[i];
+                     tp.range->ram->sink(tp.range->il, tp.range->expert0, tp.range->expert_size, tp.range->tensor, tp.off, p.buf + p.skew, p.n);
+                 }
+-            } else {
++            } else if constexpr (up) {
+                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+             }
+         }
+@@ -2072,11 +2091,199 @@ struct llama_moe_cache::impl {
+                             break;
+                         }
+                     }
++                    preload_ram();
+                 }
+             }
+         }
+     }
+ 
++    // LLAMA_MOE_CACHE_RAM_PRELOAD: fill the RAM tier at startup from a saved hot-expert list, so that the first
++    // request finds its experts in the tier instead of reading them from the NVMe
++    // one line per expert, `il e`, the most useful first; '#' starts a comment; LLAMA_MOE_CACHE_RAM_PRELOAD_MIB caps the bytes
++    // the experts are read by the direct I/O reader, as a miss is, and written through to the tier: they are not uploaded to the device
++    void preload_ram() {
++        const char * path = getenv("LLAMA_MOE_CACHE_RAM_PRELOAD");
++        if (path == nullptr || *path == '\0') {
++            return;
++        }
++        if (!ram || !ram->ok || !reader || !reader->ok) {
++            LLAMA_LOG_WARN("%s: no direct I/O reader or RAM tier, %s is ignored\n", __func__, path);
++            return;
++        }
++
++        size_t cap = ram->budget;
++        if (const char * env = getenv("LLAMA_MOE_CACHE_RAM_PRELOAD_MIB"); env != nullptr && *env != '\0') {
++            char * end = nullptr;
++            errno = 0;
++            const long mib = std::strtol(env, &end, 10);
++            if (errno == 0 && end != env && *end == '\0' && mib > 0 && mib <= 65536) {
++                cap = std::min(cap, (size_t) mib*1024*1024);
++            } else {
++                LLAMA_LOG_WARN("%s: ignoring LLAMA_MOE_CACHE_RAM_PRELOAD_MIB='%s', expected an integer in 1..65536\n", __func__, env);
++            }
++        }
++
++        // only the layers whose whole experts are in host memory and are read with direct I/O are in the tier (see copy())
++        const int32_t n_layer = (int32_t) layers.size();
++        std::vector<size_t> layer_bytes(n_layer, 0);
++        for (int32_t il = 0; il < n_layer; ++il) {
++            const layer & l = layers[il];
++            if (l.ig < 0 || l.experts.empty() || !groups[l.ig].host) {
++                continue;
++            }
++            if (std::any_of(l.experts.begin(), l.experts.end(), [&](const ggml_tensor * t) { return pins.has(t); })) {
++                continue;
++            }
++            for (const ggml_tensor * t : l.experts) {
++                layer_bytes[il] += GGML_PAD(t->nb[2], moe_cache_ram::alignment);
++            }
++        }
++
++        std::ifstream in(path);
++        if (!in) {
++            LLAMA_LOG_WARN("%s: cannot read %s\n", __func__, path);
++            return;
++        }
++
++        struct want {
++            int32_t il;
++            int32_t e;
++        };
++        std::vector<want> list;
++        std::unordered_set<uint64_t> seen;
++        std::vector<long> vals;
++        std::string line;
++        size_t planned  = 0;
++        size_t n_bad    = 0;
++        size_t n_dup    = 0;
++        size_t n_skip_l = 0;
++        size_t n_over   = 0;
++        bool   full     = false;
++        while (!full && std::getline(in, line)) {
++            const size_t hash = line.find('#');
++            if (hash != std::string::npos) {
++                line.resize(hash);
++            }
++            vals.clear();
++            const char * p = line.c_str();
++            for (;;) {
++                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == ',') {
++                    p++;
++                }
++                if (*p == '\0') {
++                    break;
++                }
++                char * end = nullptr;
++                errno = 0;
++                const long v = std::strtol(p, &end, 10);
++                if (end == p || errno != 0) {
++                    vals.clear();
++                    break;
++                }
++                vals.push_back(v);
++                p = end;
++            }
++            if (vals.empty()) {
++                continue;
++            }
++            if (vals.size() < 2 || vals[0] < 0 || vals[0] >= n_layer) {
++                n_bad++;
++                continue;
++            }
++            const int32_t il = (int32_t) vals[0];
++            if (layer_bytes[il] == 0) {
++                n_skip_l++; // not cached, not in host memory, or read through mmap
++                continue;
++            }
++            const int64_t n_expert = layers[il].experts[0]->ne[2];
++            for (size_t i = 1; i < vals.size(); ++i) {
++                const long e = vals[i];
++                if (e < 0 || e >= n_expert) {
++                    n_bad++;
++                    continue;
++                }
++                if (!seen.insert(moe_cache_ram::key_of(il, (int32_t) e)).second) {
++                    n_dup++;
++                    continue;
++                }
++                if (layer_bytes[il] > cap - planned) {
++                    full = true; // the list is ranked: the rest is less useful than what is preloaded already
++                    n_over++;
++                    break;
++                }
++                list.push_back({ il, (int32_t) e });
++                planned += layer_bytes[il];
++            }
++        }
++        if (list.empty()) {
++            LLAMA_LOG_WARN("%s: no usable expert in %s (%zu malformed, %zu duplicated, %zu in layers without a RAM tier)\n",
++                __func__, path, n_bad, n_dup, n_skip_l);
++            return;
++        }
++
++        const int64_t t0 = ggml_time_us();
++        const size_t inserted_before = ram->bytes_inserted;
++        const size_t chunk = 1ull << 30; // about a GiB per burst, so that a full tier drops the least useful entries first
++        std::vector<moe_cache_reader::range> ranges;
++        std::vector<moe_cache_reader::tier_range> tranges;
++        size_t batch     = 0;
++        size_t n_done    = 0;
++        size_t n_skipped = 0;
++        auto flush = [&]() {
++            if (ranges.empty()) {
++                return;
++            }
++            reader->preload(devices[0].backend, ranges, tranges);
++            if (ram->ok && reader->ok) {
++                ram->end_burst();
++            } else {
++                ram->discard_burst();
++            }
++            ranges.clear();
++            tranges.clear();
++            batch = 0;
++        };
++
++        // the list is ranked, the least useful entry is begun first: end_burst() puts the last begun entry first in the LRU
++        for (size_t i = list.size(); i-- > 0 && ram->ok && reader->ok; ) {
++            const int32_t il = list[i].il;
++            const int32_t e  = list[i].e;
++            std::vector<size_t> sizes;
++            sizes.reserve(layers[il].experts.size());
++            for (const ggml_tensor * t : layers[il].experts) {
++                sizes.push_back(t->nb[2]);
++            }
++            ram->begin(il, e, sizes);
++            if (ram->pend.find(moe_cache_ram::key_of(il, e)) == ram->pend.end()) {
++                n_skipped++; // the tier ran out of space, or the entry does not fit an arena
++                continue;
++            }
++            for (size_t ip = 0; ip < layers[il].experts.size(); ++ip) {
++                const ggml_tensor * t = layers[il].experts[ip];
++                const size_t size = t->nb[2];
++                ranges.push_back({ nullptr, 0, (const uint8_t *) t->data + (size_t) e*size, size });
++                tranges.push_back({ ram.get(), il, e, (int32_t) ip, size });
++            }
++            n_done++;
++            batch += layer_bytes[il];
++            if (batch >= chunk) {
++                flush();
++            }
++        }
++        flush();
++
++        const double secs = (ggml_time_us() - t0)/1e6;
++        const size_t inserted = ram->bytes_inserted - inserted_before;
++        LLAMA_LOG_INFO("%s: preloaded %zu of %zu experts from %s: %.2f MiB planned, %.2f MiB read into the tier in %.2f s (%.2f MiB/s), %zu skipped, %zu entries, %.2f of %.2f MiB used, %zu arenas, %.2f MiB pinned\n",
++            __func__, n_done, list.size(), path, planned/1024.0/1024.0, inserted/1024.0/1024.0, secs,
++            secs > 0.0 ? inserted/1024.0/1024.0/secs : 0.0, n_skipped, ram->entries.size(),
++            ram->used/1024.0/1024.0, ram->budget/1024.0/1024.0, ram->arenas.size(), ram->pinned/1024.0/1024.0);
++        if (n_bad + n_dup + n_skip_l + n_over > 0) {
++            LLAMA_LOG_INFO("%s: %zu malformed, %zu duplicated, %zu in layers without a RAM tier, %zu over the cap\n",
++                __func__, n_bad, n_dup, n_skip_l, n_over);
++        }
++    }
++
+     // the device that caches layer il
+     ggml_backend_t backend(int32_t il) const {
+         return devices[groups[layers[il].ig].id].backend;

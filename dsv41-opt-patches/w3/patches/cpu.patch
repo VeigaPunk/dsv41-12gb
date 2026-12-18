@@ -1,0 +1,195 @@
+diff --git c/src/llama-moe-cache.cpp w/src/llama-moe-cache.cpp
+index bbf67ce..fc48e34 100644
+--- c/src/llama-moe-cache.cpp
++++ w/src/llama-moe-cache.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cerrno>
+ #include <cmath>
+ #include <condition_variable>
+@@ -27,6 +28,8 @@
+ #include <vector>
+ 
+ #if defined(__linux__)
++#include <pthread.h>
++#include <sched.h>
+ #include <unistd.h>
+ #elif defined(__APPLE__)
+ #include <fcntl.h>
+@@ -932,6 +935,152 @@ struct moe_cache_ram {
+     }
+ };
+ 
++// LLAMA_MOE_CACHE_READER_CPUS pins the reader threads to their own cpus, in the syntax of
++// LLAMA_MOE_PREFILL_IO_CPUS: a comma separated list of ranges (8-31, an end may be left open),
++// single cpus (8) and 0x-prefixed hex masks (0xffff0000). the reader is created at context init,
++// before the threadpool pins the compute threads, so its threads would otherwise inherit the
++// affinity of the main thread and the tier fill reads would land on the compute cpus.
++// unset keeps the inherited affinity: no syscall (the behaviour without the variable).
++struct cpu_list {
++    const char * text     = nullptr; // the env value, for the log
++    bool         cpus[GGML_MAX_N_THREADS] = {};
++    bool         any      = false;   // at least one cpu was parsed
++    bool         valid    = true;    // the whole value parsed
++};
++
++void cpu_list_add(cpu_list & out, long lo, long hi) {
++    if (lo < 0 || hi < lo || hi >= GGML_MAX_N_THREADS) {
++        out.valid = false;
++        return;
++    }
++    for (long i = lo; i <= hi; ++i) {
++        out.cpus[i] = true;
++    }
++    out.any = true;
++}
++
++void cpu_list_add_hex(cpu_list & out, const char * s, size_t n) {
++    for (size_t i = 0; i < n; ++i) {
++        const char c = s[i];
++        int v = -1;
++        if (c >= '0' && c <= '9') {
++            v = c - '0';
++        } else if (c >= 'a' && c <= 'f') {
++            v = c - 'a' + 10;
++        } else if (c >= 'A' && c <= 'F') {
++            v = c - 'A' + 10;
++        }
++        if (v < 0) {
++            out.valid = false;
++            return;
++        }
++        const size_t base = (n - 1 - i)*4;
++        for (size_t b = 0; b < 4; ++b) {
++            if ((v & (1 << b)) == 0) {
++                continue;
++            }
++            const size_t cpu = base + b;
++            if (cpu >= GGML_MAX_N_THREADS) {
++                out.valid = false;
++                return;
++            }
++            out.cpus[cpu] = true;
++            out.any = true;
++        }
++    }
++}
++
++cpu_list read_env_reader_cpus() {
++    cpu_list out;
++
++    const char * env = getenv("LLAMA_MOE_CACHE_READER_CPUS");
++    if (env == nullptr || *env == '\0') {
++        return out; // inherit the affinity of the creating thread, the behaviour without the variable
++    }
++    out.text = env;
++
++    const char * p = env;
++    while (*p != '\0' && out.valid) {
++        const char * e   = strchr(p, ',');
++        const size_t len = e == nullptr ? strlen(p) : (size_t) (e - p);
++        if (len == 0) {
++            out.valid = false;
++            break;
++        }
++        if (len > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++            cpu_list_add_hex(out, p + 2, len - 2);
++        } else {
++            const char * q          = p;
++            const bool   open_start = *q == '-';
++            long         lo         = 0;
++            if (!open_start) {
++                char * qe = nullptr;
++                lo = strtol(q, &qe, 10);
++                if (qe == q) {
++                    out.valid = false;
++                    break;
++                }
++                q = qe;
++            }
++            if (q == p + len) {
++                cpu_list_add(out, lo, lo);
++            } else if (*q == '-') {
++                ++q;
++                long hi = GGML_MAX_N_THREADS - 1;
++                if (q != p + len) {
++                    char * qe = nullptr;
++                    hi = strtol(q, &qe, 10);
++                    if (qe != p + len) {
++                        out.valid = false;
++                        break;
++                    }
++                }
++                cpu_list_add(out, lo, hi);
++            } else {
++                out.valid = false;
++                break;
++            }
++        }
++        p += len;
++        if (*p == ',') {
++            ++p;
++        }
++    }
++    if (!out.valid) {
++        out.any = false; // an invalid list pins nothing, like an unset one
++    }
++    return out;
++}
++
++// read once, so the disabled path is one load and no syscall per thread
++const cpu_list g_reader_cpus = read_env_reader_cpus();
++
++#if defined(__linux__)
++void apply_reader_affinity() {
++    if (!g_reader_cpus.any) {
++        return; // unset: keep the inherited affinity
++    }
++    cpu_set_t cpuset;
++    CPU_ZERO(&cpuset);
++    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
++        if (g_reader_cpus.cpus[i]) {
++            CPU_SET(i, &cpuset);
++        }
++    }
++    const int err = pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
++    if (err != 0) {
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true)) {
++            LLAMA_LOG_WARN("%s: cannot set the affinity of a reader thread to %s: %s\n",
++                __func__, g_reader_cpus.text, strerror(err));
++        }
++    }
++}
++#else
++void apply_reader_affinity() {
++}
++#endif
++
+ // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+ // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
+ struct moe_cache_reader {
+@@ -1045,6 +1194,12 @@ struct moe_cache_reader {
+         slot_size = (size_t) env_int("LLAMA_MOE_CACHE_READER_SLOT_MIB", 2, 1, 256)*1024*1024;
+         LLAMA_LOG_INFO("%s: %d reader threads, %d staging slots of %.2f MiB, %.2f MiB of pinned staging per device\n",
+             __func__, n_threads, n_slots, slot_size/1024.0/1024.0, (double) n_slots*slot_size/1024.0/1024.0);
++        if (g_reader_cpus.any) {
++            LLAMA_LOG_INFO("%s: reader cpus %s\n", __func__, g_reader_cpus.text);
++        }
++        if (!g_reader_cpus.valid) {
++            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_READER_CPUS is invalid, the reader threads inherit the affinity of the creating thread\n", __func__);
++        }
+ #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+         size_t align_max = 1;
+         for (const auto & m : model.get_mappings()) {
+@@ -1199,6 +1354,7 @@ struct moe_cache_reader {
+     }
+ 
+     void worker() {
++        apply_reader_affinity();
+         std::unique_lock<std::mutex> lock(mutex);
+         for (;;) {
+             cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });

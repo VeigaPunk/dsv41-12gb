@@ -1,0 +1,269 @@
+diff --git a/ggml/src/ggml-cpu/moe-prefill.cpp b/ggml/src/ggml-cpu/moe-prefill.cpp
+index 503072b..f567e16 100644
+--- a/ggml/src/ggml-cpu/moe-prefill.cpp
++++ b/ggml/src/ggml-cpu/moe-prefill.cpp
+@@ -17,6 +17,8 @@
+ #include <vector>
+ 
+ #if defined(__linux__)
++#include <pthread.h>
++#include <sched.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #endif
+@@ -45,8 +47,132 @@ int read_env_threads() {
+     return (int) std::min<long>(v, max_threads);
+ }
+ 
++int read_env_trace() {
++    const char * env = getenv("LLAMA_MOE_PREFILL_TRACE");
++    if (env == nullptr || *env == '\0') {
++        return 0;
++    }
++    return strtol(env, nullptr, 10) != 0;
++}
++
++// cpu list of the I/O threads: a comma separated list of ranges (8-31, ends may be left open),
++// single cpus (8) and 0x-prefixed hex masks (0xffff0000, the last digit are cpus 0-3). the parts
++// follow the ggml cpu options, a list of them is an extension of the single --cpu-range/--cpu-mask
++struct cpu_list {
++    const char * text     = nullptr; // the env value, for the log
++    bool         cpus[GGML_MAX_N_THREADS] = {};
++    bool         any      = false;   // at least one cpu was parsed
++    bool         valid    = true;    // the whole value parsed
++};
++
++void cpu_list_add(cpu_list & out, long lo, long hi) {
++    if (lo < 0 || hi < lo || hi >= GGML_MAX_N_THREADS) {
++        out.valid = false;
++        return;
++    }
++    for (long i = lo; i <= hi; ++i) {
++        out.cpus[i] = true;
++    }
++    out.any = true;
++}
++
++void cpu_list_add_hex(cpu_list & out, const char * s, size_t n) {
++    for (size_t i = 0; i < n; ++i) {
++        const char c = s[i];
++        int v = -1;
++        if (c >= '0' && c <= '9') {
++            v = c - '0';
++        } else if (c >= 'a' && c <= 'f') {
++            v = c - 'a' + 10;
++        } else if (c >= 'A' && c <= 'F') {
++            v = c - 'A' + 10;
++        }
++        if (v < 0) {
++            out.valid = false;
++            return;
++        }
++        const size_t base = (n - 1 - i)*4;
++        for (size_t b = 0; b < 4; ++b) {
++            if ((v & (1 << b)) == 0) {
++                continue;
++            }
++            const size_t cpu = base + b;
++            if (cpu >= GGML_MAX_N_THREADS) {
++                out.valid = false;
++                return;
++            }
++            out.cpus[cpu] = true;
++            out.any = true;
++        }
++    }
++}
++
++cpu_list read_env_io_cpus() {
++    cpu_list out;
++
++    const char * env = getenv("LLAMA_MOE_PREFILL_IO_CPUS");
++    if (env == nullptr || *env == '\0') {
++        return out; // inherit the batch affinity, the behaviour without the variable
++    }
++    out.text = env;
++
++    const char * p = env;
++    while (*p != '\0' && out.valid) {
++        const char * e   = strchr(p, ',');
++        const size_t len = e == nullptr ? strlen(p) : (size_t) (e - p);
++        if (len == 0) {
++            out.valid = false;
++            break;
++        }
++        if (len > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++            cpu_list_add_hex(out, p + 2, len - 2);
++        } else {
++            const char * q          = p;
++            const bool   open_start = *q == '-';
++            long         lo         = 0;
++            if (!open_start) {
++                char * qe = nullptr;
++                lo = strtol(q, &qe, 10);
++                if (qe == q) {
++                    out.valid = false;
++                    break;
++                }
++                q = qe;
++            }
++            if (q == p + len) {
++                cpu_list_add(out, lo, lo);
++            } else if (*q == '-') {
++                ++q;
++                long hi = GGML_MAX_N_THREADS - 1;
++                if (q != p + len) {
++                    char * qe = nullptr;
++                    hi = strtol(q, &qe, 10);
++                    if (qe != p + len) {
++                        out.valid = false;
++                        break;
++                    }
++                }
++                cpu_list_add(out, lo, hi);
++            } else {
++                out.valid = false;
++                break;
++            }
++        }
++        p += len;
++        if (*p == ',') {
++            ++p;
++        }
++    }
++    if (!out.valid) {
++        out.any = false; // an invalid list pins nothing, like an unset one
++    }
++    return out;
++}
++
+ // read once, so the disabled path is one load and no guarded local initialization per op or thread
+-const int    g_env_threads = read_env_threads();
++const int      g_env_threads = read_env_threads();
++const int      g_env_trace   = read_env_trace();
++const cpu_list g_io_cpus     = read_env_io_cpus();
+ #if defined(__linux__)
+ const size_t g_page        = (size_t) sysconf(_SC_PAGESIZE);
+ #else
+@@ -99,6 +225,7 @@ struct state {
+     std::atomic<bool> populate_ok{true};
+ 
+     std::atomic<uint64_t> n_ops{0};       // hooked ops that started a job
++    std::atomic<uint64_t> n_tokens{0};    // tokens of those ops
+     std::atomic<uint64_t> n_experts{0};   // expert ranges populated
+     std::atomic<uint64_t> n_bytes{0};     // bytes of those ranges
+     std::atomic<uint64_t> populate_ns{0}; // worker time of the ranges
+@@ -129,7 +256,14 @@ struct state {
+             }
+             throw;
+         }
+-        GGML_LOG_INFO("%s: MoE prefill populate with %d I/O threads\n", __func__, n);
++        if (g_io_cpus.any) {
++            GGML_LOG_INFO("%s: MoE prefill populate with %d I/O threads, I/O cpus %s\n", __func__, n, g_io_cpus.text);
++        } else {
++            GGML_LOG_INFO("%s: MoE prefill populate with %d I/O threads\n", __func__, n);
++        }
++        if (!g_io_cpus.valid) {
++            GGML_LOG_WARN("%s: LLAMA_MOE_PREFILL_IO_CPUS is invalid, the I/O threads inherit the batch affinity\n", __func__);
++        }
+     }
+ 
+     ~state() {
+@@ -198,7 +332,43 @@ void populate_range(state * s, const uint8_t * addr, size_t size) {
+ #endif
+ }
+ 
++#if defined(__linux__)
++// the pool is created lazily by the graph thread that runs the batch, so the threads would
++// inherit the batch cpumask and compete with the compute threads for it (see the launcher comment
++// about CPU_STRICT_BATCH): pin them to their own cpus instead
++void apply_io_affinity() {
++    if (!g_io_cpus.any) {
++        return; // unset: keep the inherited affinity
++    }
++    cpu_set_t cpuset;
++    CPU_ZERO(&cpuset);
++    for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
++        if (g_io_cpus.cpus[i]) {
++            CPU_SET(i, &cpuset);
++        }
++    }
++#if defined(__ANDROID__)
++    // bionic has no pthread_setaffinity_np before API 36 (see ggml_thread_apply_affinity)
++    const int err = sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0 ? 0 : errno;
++#else
++    const int err = pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
++#endif
++    if (err != 0) {
++        static std::atomic<bool> warned{false};
++        if (!warned.exchange(true)) {
++            GGML_LOG_WARN("%s: cannot set the affinity of an I/O thread to %s: %s\n",
++                __func__, g_io_cpus.text, strerror(err));
++        }
++    }
++}
++#else
++void apply_io_affinity() {
++}
++#endif
++
+ void state_worker(state * s) {
++    apply_io_affinity();
++
+     for (;;) {
+         piece item;
+         {
+@@ -250,10 +420,13 @@ void print_stats() {
+     const double  ns  = 1e-9;
+     const uint64_t ops = s->n_ops.load();
+     const double  div = ops > 0 ? (double) ops : 1.0;
+-    GGML_LOG_INFO("%s: ops = %llu, experts = %llu, %.2f MiB populated, populate %.3f s total (%.3f s/op), "
+-                  "op wall %.3f s total (%.3f s/op), gate wait %.3f s total (%.3f s/op, %llu waits)\n",
++    GGML_LOG_INFO("%s: ops = %llu, tokens = %llu (%.1f/op), experts = %llu, %.2f MiB populated, "
++                  "populate %.3f s total (%.3f s/op), op wall %.3f s total (%.3f s/op), "
++                  "gate wait %.3f s total (%.3f s/op, %llu waits)\n",
+         __func__,
+         (unsigned long long) ops,
++        (unsigned long long) s->n_tokens.load(),
++        (double) s->n_tokens.load()/div,
+         (unsigned long long) s->n_experts.load(),
+         s->n_bytes.load()/1024.0/1024.0,
+         s->populate_ns.load()*ns,
+@@ -379,6 +552,12 @@ void ggml_cpu_moe_prefill_begin(const struct ggml_tensor * src0, const struct gg
+             return;
+         }
+ 
++        if (g_env_trace) {
++            GGML_LOG_INFO("%s: tokens = %lld, used experts = %lld, %.2f MiB\n", __func__,
++                (long long) n_tokens, (long long) n_used,
++                (double) n_used*(double) j.stride/1024.0/1024.0);
++        }
++
+         // all allocation happens before the job is published. the pieces are in ascending expert
+         // order, which is the order in which the compute threads wait for them
+         std::vector<piece> local;
+@@ -392,6 +571,7 @@ void ggml_cpu_moe_prefill_begin(const struct ggml_tensor * src0, const struct gg
+         j.active.store(true, std::memory_order_release);
+         s->op_start_ns.store(now_ns());
+         s->n_ops.fetch_add(1);
++        s->n_tokens.fetch_add((uint64_t) n_tokens);
+         s->n_experts.fetch_add((uint64_t) n_used);
+         s->n_bytes.fetch_add((uint64_t) n_used * (uint64_t) j.stride);
+         {
+diff --git a/ggml/src/ggml-cpu/moe-prefill.h b/ggml/src/ggml-cpu/moe-prefill.h
+index 73eed8f..f580e0f 100644
+--- a/ggml/src/ggml-cpu/moe-prefill.h
++++ b/ggml/src/ggml-cpu/moe-prefill.h
+@@ -9,7 +9,11 @@
+ // the population of exactly the selected expert ranges to a small pool of I/O threads, so that the
+ // compute threads read resident pages only.
+ //
+-// enabled by LLAMA_MOE_PREFILL_IO_THREADS (default 0 = disabled, the current behaviour):
++// enabled by LLAMA_MOE_PREFILL_IO_THREADS (default 0 = disabled, the current behaviour).
++// LLAMA_MOE_PREFILL_IO_CPUS=<list> pins the I/O threads to their own cpus: a comma separated list of
++// ranges and single cpus, as in --cpu-range (e.g. 8-31 or 8-15,24-31), or 0x-prefixed hex as in
++// --cpu-mask; unset keeps the affinity they inherit from the batch thread.
++// LLAMA_MOE_PREFILL_TRACE=1 logs the tokens and the used experts of every populated ubatch.
+ 
+ #include "ggml.h"
+ 

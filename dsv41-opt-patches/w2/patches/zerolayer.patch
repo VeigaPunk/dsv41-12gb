@@ -1,0 +1,143 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index b10bcd4..273a39a 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1491,6 +1491,8 @@ struct llama_moe_cache::impl {
+         size_t n_scalar = 0; // per-tensor scales of all layers
+         size_t host_bytes = 0;
+         int32_t n_slots = 0;
++        size_t tier_hits   = 0; // misses of the device cache that the RAM tier served
++        size_t tier_misses = 0;
+         moe_cache_lru lru;
+         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
+ 
+@@ -1741,24 +1743,94 @@ struct llama_moe_cache::impl {
+         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+         const bool in_graph = n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+ 
+-        std::vector<size_t> n_tensors(devices.size(), 0);
+-        size_t n_tensors_host = 0;
+-        for (group & g : groups) {
++        // the budget of a group is the size of its experts, so every group caches about the same fraction of them
++        // the fixed cost of a group (the padding of one expert, the scalars) is a larger share of a small group, so a
++        // group of one layer can afford fewer slots than the experts of one token: it would be dropped and its layers
++        // would read the disk on every token. It gets n_expert_used slots instead, the other groups of the device lose
++        // the slots it takes (below the device budget, which is the sum of the group budgets)
++        std::vector<size_t>  group_budget(groups.size(), 0);
++        std::vector<size_t> device_budget(devices.size(), 0);
++        std::vector<int32_t> affordable(groups.size(), 0); // the slots of the proportional budget, before the raise
++        size_t n_raised = 0;
++        for (size_t ig = 0; ig < groups.size(); ++ig) {
++            group & g = groups[ig];
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+             const int32_t max_slots = g.layers.size()*n_expert;
+-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
++            group_budget[ig]  = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
++            device_budget[g.id] += group_budget[ig];
++            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= group_budget[ig]) {
+                 g.n_slots++;
+             }
++            affordable[ig] = g.n_slots;
+             if (g.n_slots < n_expert_used) {
+                 if (!g.host) {
+                     throw std::runtime_error("MoE cache budget is too small for the experts that are not in host memory");
+                 }
+-                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
++                if (g.n_slots > 0) {
++                    g.n_slots = std::min(n_expert_used, max_slots);
++                    n_raised++;
++                }
++            }
++        }
++        // the raised groups are over their own budget: take the slots from the groups of the device that have the most
++        for (size_t id = 0; id < devices.size(); ++id) {
++            size_t total = 0;
++            for (const group & g : groups) {
++                total += g.id == (int32_t) id && g.n_slots > 0 ? alloc_size(g, g.n_slots) : 0;
++            }
++            while (total > device_budget[id]) {
++                group * best  = nullptr;
++                size_t  freed = 0;
++                for (group & g : groups) {
++                    if (g.id != (int32_t) id || g.n_slots <= n_expert_used) {
++                        continue;
++                    }
++                    if (best == nullptr || g.n_slots > best->n_slots) {
++                        best  = &g;
++                        freed = alloc_size(g, g.n_slots) - alloc_size(g, g.n_slots - 1);
++                    }
++                }
++                if (best == nullptr) {
++                    break; // every group is down to one token's experts: the cache is below that
++                }
++                best->n_slots--;
++                total -= freed;
++            }
++            // a device where every group is down to one token's experts and still over its budget: drop the raised
++            // groups, the cache is smaller than the slots that its groups need (the old behaviour)
++            for (size_t ig = 0; ig < groups.size() && total > device_budget[id]; ++ig) {
++                group & g = groups[ig];
++                if (g.id != (int32_t) id || g.n_slots <= affordable[ig]) {
++                    continue;
++                }
++                total -= alloc_size(g, g.n_slots); // a dropped group allocates nothing
+                 g.n_slots = 0;
++                n_raised--;
++            }
++        }
++        for (const group & g : groups) {
++            if (g.n_slots == 0) {
++                LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
++            }
++        }
++        {
++            // one line with the slots of every group: the raised groups take the path of the others on one-token
++            // graphs (see copy: device hits, then the RAM tier), the others read the disk on every token
++            std::string slots;
++            for (size_t ig = 0; ig < groups.size(); ++ig) {
++                slots += format("%s%zu=%d/%zu", ig == 0 ? "" : " ", ig, groups[ig].n_slots, groups[ig].layers.size());
++            }
++            LLAMA_LOG_INFO("%s: %zu groups, slots/layers: %s; %d slots per token of a group (n_expert_used), %zu groups raised to that\n",
++                __func__, groups.size(), slots.c_str(), n_expert_used, n_raised);
++        }
++        std::vector<size_t> n_tensors(devices.size(), 0);
++        size_t n_tensors_host = 0;
++        for (group & g : groups) {
++            if (g.n_slots == 0) {
+                 continue;
+             }
++            const int32_t n_expert = g.ref[0]->ne[2];
+             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+             size_t n_scales = 0;
+             for (const auto & rows : g.scale_rows) {
+@@ -2506,6 +2578,11 @@ struct llama_moe_cache::impl {
+             ram_hits.assign(fills.size(), nullptr);
+             for (size_t i = 0; i < fills.size(); ++i) {
+                 ram_hits[i] = ram->lookup(il, fills[i].expert);
++                if (ram_hits[i] != nullptr) {
++                    g.tier_hits++;
++                } else {
++                    g.tier_misses++;
++                }
+             }
+             // the space of the misses is reserved before any tier memory feeds the stream, evicting the least recently used entries
+             for (size_t i = 0; i < fills.size(); ++i) {
+@@ -2674,6 +2751,16 @@ struct llama_moe_cache::impl {
+                 ram->used/1024.0/1024.0, ram->budget/1024.0/1024.0,
+                 ram->arenas.size(), ram->pinned/1024.0/1024.0,
+                 rate, ram->measure_bytes/1024.0/1024.0, ram->measure_us/1000.0, ram->measure_layers);
++            // the slots and the tier hits of each group: a group without slots bypasses both (see the ctor and copy)
++            for (size_t ig = 0; ig < groups.size(); ++ig) {
++                const group & g = groups[ig];
++                const size_t m = g.tier_hits + g.tier_misses;
++                if (m == 0 && g.n_slots > 0) {
++                    continue;
++                }
++                LLAMA_LOG_INFO("llama_moe_cache: group %zu: %d slots, %zu layers, RAM tier hits = %zu, misses = %zu%s\n",
++                    ig, g.n_slots, g.layers.size(), g.tier_hits, g.tier_misses, m > 0 ? format(" (%.2f%%)", 100.0*g.tier_hits/m).c_str() : "");
++            }
+         }
+     }
+ };
